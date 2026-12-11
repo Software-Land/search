@@ -6,6 +6,8 @@ Copyright 2026 Software.Land. Versions 0.5.0 and later are source-available unde
 
 Source: [github.com/Software-Land/search](https://github.com/Software-Land/search). This tree is **0.x**.
 
+Npm: [@software-land/search](https://www.npmjs.com/package/@software-land/search).
+
 ## What it is
 
 A JavaScript **runtime** that indexes documents, searches them, explains hits, and can attach a related-document rail from a compiled graph. It does not download models, call an LLM, or depend on a CMS.
