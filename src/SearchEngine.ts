@@ -1059,11 +1059,17 @@ export class SearchEngine {
         if (!m) throw new Error("group wiring: packed direct hit without registered concept masks");
         titleConceptMask = m.titleConceptMask;
         bodyConceptMask = m.bodyConceptMask;
-        fv.standaloneRecallScore ??= 0;
-        fv.topicalRecallScore ??= 0;
-        fv.equivalentRecallScore ??= 0;
-        fv.equivalentRecallBodyOccurrenceCount ??= 0;
       }
+      // Packed-lane eligibility (rankingEvidenceEligibilityReason) rejects
+      // standalone/topical/equivalent recall queries, so the recall-score
+      // fields and the equivalent-recall occurrence count are lane-constant
+      // zero for every hit on this query (packed directs lack the getters;
+      // appended extractFeatures hits omit the fields when absent). Filling
+      // an absent field with 0 here asserts exactly that eligibility fact.
+      fv.standaloneRecallScore ??= 0;
+      fv.topicalRecallScore ??= 0;
+      fv.equivalentRecallScore ??= 0;
+      fv.equivalentRecallBodyOccurrenceCount ??= 0;
       const occ = fv.directBodyOccurrenceCount;
       if (typeof occ !== "number" || !Number.isInteger(occ) || occ < 0) {
         fv.directBodyOccurrenceCount = directBodyOccurrenceCount(query, hit.document);
@@ -1092,8 +1098,9 @@ export class SearchEngine {
       repHitBySig.set(b.sigId, hitByOrdinal.get(b.membersEncounter[0] as number) as FeaturedHit);
       if (b.membersEncounter.length > maxBucket) maxBucket = b.membersEncounter.length;
     }
+    const strategyConstraints = constraintsForStrategy(strategy);
     const cmpSigs = (a: number, b: number) =>
-      compareConstraint(repHitBySig.get(a) as never, repHitBySig.get(b) as never).order;
+      compareConstraint(repHitBySig.get(a) as never, repHitBySig.get(b) as never, strategyConstraints).order;
     const certified = this.groupRanking.certified === true;
     const grouped = rankGrouped(table, cmpSigs, {
       limit,
@@ -1113,8 +1120,12 @@ export class SearchEngine {
     // constraintMeta cycles from the kernel SCC mirror mapped to rep ids.
     // conflictCount diagnosis is production-graph work not mirrored here
     // (meta-only field; explain is excluded from the group path).
-    const constraints = constraintsForStrategy(strategy);
-    const annotate = (hits: FeaturedHit[], cycles: number[][]): RankedHit[] => {
+    const constraints = strategyConstraints;
+    const annotate = (
+      hits: FeaturedHit[],
+      cycles: number[][],
+      ranks?: readonly number[]
+    ): RankedHit[] => {
       const constraintMeta = {
         cycles: cycles.map((cyc) =>
           cyc.map((sigId) => (repHitBySig.get(sigId)?.document.id ?? sigId) as unknown)
@@ -1124,7 +1135,7 @@ export class SearchEngine {
       return hits.map((c, i) => ({
         ...c,
         score: c.score ?? 0,
-        rank: i + 1,
+        rank: ranks ? (ranks[i] as number) : i + 1,
         constraintVsNext:
           i + 1 < hits.length
             ? compareConstraint(c as never, hits[i + 1] as never, constraints)
@@ -1151,7 +1162,7 @@ export class SearchEngine {
       };
     }
     const hits = grouped.certified.rows.map((r) => hitByOrdinal.get(r.ordinal) as FeaturedHit);
-    const ranked = annotate(hits, []);
+    const ranked = annotate(hits, [], grouped.certified.rows.map((r) => r.rank));
     return {
       ranked,
       groupMode: "certified" as const,
