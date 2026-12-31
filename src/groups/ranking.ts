@@ -11,26 +11,16 @@
  * interleave one candidate at a time.
  *
  * Member order inside a signature group: all members sorted by
- * (scoreQ6 desc, bodyPhraseCount desc, ordinal asc) when the body-phrase
- * tie-break is enabled. `bp-conditional` with `weakPackEligible` false
- * drops the phrase key and orders by (scoreQ6 desc, ordinal asc). Members
- * of one feature set share score/bodyPhrase, so ordinal asc == id asc.
+ * (scoreQ6 desc, bodyPhraseCount desc, ordinal asc). Members of one
+ * feature set share score/bodyPhrase, so ordinal asc == id asc. This
+ * matches compareScoreThenWeakBodyThenId for the facts carried here,
+ * except the conditional weak-pack gate, which a production kernel
+ * evaluates from flags (see report).
  */
 import { collectMembers, forEachMember, memberAt, type GroupTable } from "./queryGroups.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 
 export type SignatureComparator = (sigA: number, sigB: number) => number; // <0 A above B
-
-/** Stated within-signature order. Default matches the historical bp-always ranker. */
-export type RankWithinOrder = {
-  withinOrder?: "bp-always" | "bp-conditional";
-  weakPackEligible?: boolean;
-};
-
-function bodyPhraseTieBreakEnabled(order?: RankWithinOrder): boolean {
-  if (!order || order.withinOrder !== "bp-conditional") return true;
-  return order.weakPackEligible === true;
-}
 
 export type RankedGroupOrder = {
   /** Ordinals in global rank order, up to limit (+ whole cycle block tail). */
@@ -68,7 +58,7 @@ function ordinalScoreTables(table: GroupTable): { score: Int32Array; phrase: Int
   return { score, phrase };
 }
 
-export function buildSignatureBuckets(table: GroupTable, order?: RankWithinOrder): SigBucket[] {
+export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
   const bySig = new Map<number, number[]>();
   for (let g = 0; g < table.groupCount; g++) {
     const sid = table.groupSignature[g] as number;
@@ -77,7 +67,6 @@ export function buildSignatureBuckets(table: GroupTable, order?: RankWithinOrder
     arr.push(g);
   }
   const { score, phrase } = ordinalScoreTables(table);
-  const useBp = bodyPhraseTieBreakEnabled(order);
   const buckets: SigBucket[] = [];
   for (const [sigId, groups] of bySig) {
     const members: number[] = [];
@@ -86,11 +75,9 @@ export function buildSignatureBuckets(table: GroupTable, order?: RankWithinOrder
       const sa = score[a] as number;
       const sb = score[b] as number;
       if (sb !== sa) return sb - sa;
-      if (useBp) {
-        const pa = phrase[a] as number;
-        const pb = phrase[b] as number;
-        if (pb !== pa) return pb - pa;
-      }
+      const pa = phrase[a] as number;
+      const pb = phrase[b] as number;
+      if (pb !== pa) return pb - pa;
       return a - b;
     });
     buckets.push({ sigId, membersSorted: members, cursor: 0 });
@@ -151,13 +138,8 @@ export function rankGroups(
   compareSignatures: SignatureComparator,
   scoreOfOrdinalHint: (sigId: number) => { scoreQ6: number; bodyPhraseCount: number },
   limit: number,
-  order?: RankWithinOrder,
 ): RankedGroupOrder {
-  const buckets = buildSignatureBuckets(table, order);
-  if (!(limit > 0)) {
-    return { ordinals: [], cycles: [], signatureCount: buckets.length, bucketCompares: 0, materialized: 0 };
-  }
-  const useBp = bodyPhraseTieBreakEnabled(order);
+  const buckets = buildSignatureBuckets(table);
   const { score: scoreByOrd, phrase: phraseByOrd } = ordinalScoreTables(table);
   const B = buckets.length;
   const edges: number[] = [];
@@ -202,7 +184,7 @@ export function rankGroups(
         all.push({ ord, score: scoreByOrd[ord] as number, bp: phraseByOrd[ord] as number });
       }
     }
-    all.sort((x, y) => (y.score - x.score) || (useBp ? y.bp - x.bp : 0) || (x.ord - y.ord));
+    all.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
     return { isBlock: true, members: all.map((m) => m.ord), cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
   });
 
@@ -212,9 +194,9 @@ export function rankGroups(
     const oa = keyOrd(a); const ob = keyOrd(b);
     const sa = scoreByOrd[oa] as number; const sb = scoreByOrd[ob] as number;
     const pa = phraseByOrd[oa] as number; const pb = phraseByOrd[ob] as number;
-    // Within-order at frontier: score desc, optional bodyPhrase desc, ordinal asc.
+    // Within-order at frontier: score desc, bodyPhrase desc, ordinal asc.
     if (sb !== sa) return sb < sa;
-    if (useBp && pb !== pa) return pb < pa;
+    if (pb !== pa) return pb < pa;
     return oa < ob;
   };
   // Simple frontier selection (prototype): linear scan for best ready supernode.
@@ -335,29 +317,21 @@ type SupState = {
 function keyCmp(
   aScore: number, aBp: number, aOrd: number,
   bScore: number, bBp: number, bOrd: number,
-  useBp = true,
 ): number {
-  // <0 iff a ranks strictly above b (score desc, optional bodyPhrase desc, ordinal asc)
+  // <0 iff a ranks strictly above b (score desc, bodyPhrase desc, ordinal asc)
   if (aScore !== bScore) return bScore - aScore;
-  if (useBp && aBp !== bBp) return bBp - aBp;
+  if (aBp !== bBp) return bBp - aBp;
   return aOrd - bOrd;
 }
 
 export function rankGroupsCertified(
   table: GroupTable,
   compareSignatures: SignatureComparator,
-  opts: {
-    limit: number;
-    relatedLimit: number;
-    strategy?: "hybrid" | "separate" | "none";
-    withinOrder?: "bp-always" | "bp-conditional";
-    weakPackEligible?: boolean;
-  },
+  opts: { limit: number; relatedLimit: number; strategy?: "hybrid" | "separate" | "none" },
 ): CertifiedDepthResult {
   const limit = Math.max(0, opts.limit | 0);
   const relatedLimit = Math.max(0, opts.relatedLimit | 0);
   const strategy = opts.strategy ?? "hybrid";
-  const useBp = bodyPhraseTieBreakEnabled(opts);
 
   // Segments per signature + per-class totals.
   const segsBySig = new Map<number, SegState[]>();
@@ -467,7 +441,7 @@ export function rankGroupsCertified(
     let best: SegState | null = null;
     for (const seg of sup.segs) {
       if (seg.off >= seg.size) continue;
-      if (!best || keyCmp(seg.score, seg.bp, segHeadOrd(seg), best.score, best.bp, segHeadOrd(best), useBp) < 0) best = seg;
+      if (!best || keyCmp(seg.score, seg.bp, segHeadOrd(seg), best.score, best.bp, segHeadOrd(best)) < 0) best = seg;
     }
     return best;
   };
@@ -498,10 +472,10 @@ export function rankGroupsCertified(
     let secondKey: [number, number, number] | null = null;
     for (const g of ready) {
       const k = headKeyOf(supers[g] as SupState);
-      if (!bestKey || keyCmp(k[0], k[1], k[2], bestKey[0], bestKey[1], bestKey[2], useBp) < 0) {
+      if (!bestKey || keyCmp(k[0], k[1], k[2], bestKey[0], bestKey[1], bestKey[2]) < 0) {
         secondKey = bestKey;
         bestKey = k; bestG = g;
-      } else if (!secondKey || keyCmp(k[0], k[1], k[2], secondKey[0], secondKey[1], secondKey[2], useBp) < 0) {
+      } else if (!secondKey || keyCmp(k[0], k[1], k[2], secondKey[0], secondKey[1], secondKey[2]) < 0) {
         secondKey = k;
       }
     }
@@ -515,7 +489,7 @@ export function rankGroupsCertified(
       type M = { seg: SegState; idx: number; ord: number };
       const members: M[] = [];
       for (const seg of sup.segs) for (let i = seg.off; i < seg.size; i++) members.push({ seg, idx: i, ord: memberAt(table, seg.gid, i) });
-      members.sort((x, y) => keyCmp(x.seg.score, x.seg.bp, x.ord, y.seg.score, y.seg.bp, y.ord, useBp));
+      members.sort((x, y) => keyCmp(x.seg.score, x.seg.bp, x.ord, y.seg.score, y.seg.bp, y.ord));
       // Group consecutive members of the same segment for emitFromSegment counting,
       // but ranks must follow member-wise order: emit in sorted order one by one
       // is too slow for big blocks, so emit segment runs in sorted sequence by
@@ -550,13 +524,13 @@ export function rankGroupsCertified(
     for (const s2 of sup.segs) {
       if (s2 === seg || s2.off >= s2.size) continue;
       const k: [number, number, number] = [s2.score, s2.bp, segHeadOrd(s2)];
-      if (!otherKey || keyCmp(k[0], k[1], k[2], otherKey[0], otherKey[1], otherKey[2], useBp) < 0) otherKey = k;
+      if (!otherKey || keyCmp(k[0], k[1], k[2], otherKey[0], otherKey[1], otherKey[2]) < 0) otherKey = k;
     }
     const worst = (sc: number, bp: number, ord: number) => ({ sc, bp, ord });
     const w = worst(seg.score, seg.bp, segWorstOrd(seg));
     let emitN: number;
-    if ((!hasSecond || keyCmp(w.sc, w.bp, w.ord, secondScore, secondBp, secondOrd, useBp) < 0) &&
-        (!otherKey || keyCmp(w.sc, w.bp, w.ord, otherKey[0], otherKey[1], otherKey[2], useBp) < 0)) {
+    if ((!hasSecond || keyCmp(w.sc, w.bp, w.ord, secondScore, secondBp, secondOrd) < 0) &&
+        (!otherKey || keyCmp(w.sc, w.bp, w.ord, otherKey[0], otherKey[1], otherKey[2]) < 0)) {
       emitN = remaining;
     } else {
       emitN = 1; // tie/interleave zone: member-by-member frontier

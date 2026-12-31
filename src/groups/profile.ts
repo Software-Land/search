@@ -487,31 +487,22 @@ async function profilePhase3(): Promise<AnyRec> {
       const producerMs = performance.now() - tProd;
       const tStamp = performance.now();
       let facts: Int32Array;
-      let groupOrdinals = ordinals;
       try {
         facts = packEvidenceInputs(evidences.map((e, i) => ({ ...e, directBodyOccurrenceCount: e.directBodyOccurrenceCount ?? -1 })), masks);
       } catch {
-        // Batch fail-closed (some candidate ineligible): stamp eligible rows
-        // only. Failed rows stay counted in ineligibleReasons and are omitted
-        // from grouping so a zeroed occurrence cannot merge with real zeros.
-        const packedFacts: number[] = [];
-        const packedOrds: number[] = [];
+        // Batch fail-closed (some candidate ineligible): fall back per-candidate
+        // stamping with occurrence forced from fv (extractFeatures sets it; a
+        // missing value counts as uncomputed and is reported, not hidden).
+        facts = new Int32Array(evidences.length * EVIDENCE_FACT_COUNT);
         const { stampEvidenceFacts } = await import("./groupEvidence.js");
-        const slotFacts = new Int32Array(EVIDENCE_FACT_COUNT);
         evidences.forEach((e, i) => {
-          try {
-            stampEvidenceFacts(e, slotFacts, 0);
-            slotFacts[F.TITLE_CONCEPT_MASK] = masks[i]?.[0] ?? 0;
-            slotFacts[F.BODY_CONCEPT_MASK] = masks[i]?.[1] ?? 0;
-            for (let k = 0; k < EVIDENCE_FACT_COUNT; k++) packedFacts.push(slotFacts[k] as number);
-            packedOrds.push(ordinals[i] as number);
-          } catch { /* ineligible: reported via ineligibleReasons, excluded from grouping */ }
+          try { stampEvidenceFacts(e, facts, i); } catch { /* left zeroed; counted below */ }
+          facts[i * EVIDENCE_FACT_COUNT + F.TITLE_CONCEPT_MASK] = masks[i]?.[0] ?? 0;
+          facts[i * EVIDENCE_FACT_COUNT + F.BODY_CONCEPT_MASK] = masks[i]?.[1] ?? 0;
         });
-        facts = Int32Array.from(packedFacts);
-        groupOrdinals = packedOrds;
       }
       const stampMs = performance.now() - tStamp;
-      const ordArr = Int32Array.from(groupOrdinals);
+      const ordArr = Int32Array.from(ordinals);
       const buildSamples = medianOfSamples(() => { buildQueryGroups(facts, ordArr, n); }, 3, 1);
       const table = buildQueryGroups(facts, ordArr, n);
       const proofHybrid = computeRetainProof(table, { limit: 10, relatedLimit: 5, strategy: "hybrid", withinOrder: "bp-always" });

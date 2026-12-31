@@ -87,16 +87,6 @@ export type GroupEvidenceInput = {
   relationshipStrength?: number;
   titleTokenCount?: number;
   contextualPrefixQuality?: number;
-  /** Read by classifyDirect for the repeated body-phrase moderate class. */
-  queryTokenCount?: number;
-  /** Read by classifyDirect; configured-form body match is moderate. */
-  configuredFormBodyMatch?: boolean;
-  /** Read by classifyDirect; summary/body mentions classify as weak. */
-  configuredConceptFieldEvidence?: {
-    title: false | "key" | "form";
-    summary: false | "key" | "form";
-    body: false | "key" | "form";
-  };
   /** Stamped class; derived via classifyDirect when absent. */
   directClass?: DirectClassName;
   // Score-only modelled terms (facts 18-23, schema v2):
