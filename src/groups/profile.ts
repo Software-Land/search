@@ -389,9 +389,12 @@ function profilePhase2(): AnyRec {
         ordinalRunHeaderBytes: st.ordinalRunHeaderBytes,
         compressionOrdinalRuns: Number(st.compressionVsBaselineOrdinalRuns.toFixed(3)),
         sequenceHeaderBytesAdded: st.sequenceRunHeaderBytes,
-        repSkipR10: representativeSkipOverRuns(ordRuns, 10),
-        repSkipR10SequenceHeaders: representativeSkipOverRuns(seqRuns, 10).headersExaminedUntilDone,
-        repSkipR10SingleListHeaders: representativeSkipOverRuns(ordRuns, 10).headersExaminedSingleList,
+        // Weak single-token body pack only; title hits differ in score/signature.
+        ...(field === "body" ? {
+          repSkipR10: representativeSkipOverRuns(ordRuns, 10),
+          repSkipR10SequenceHeaders: representativeSkipOverRuns(seqRuns, 10).headersExaminedUntilDone,
+          repSkipR10SingleListHeaders: representativeSkipOverRuns(ordRuns, 10).headersExaminedSingleList,
+        } : {}),
         extrapolate1M: {
           entries: entries1M,
           ordinalRuns: runs1M,
