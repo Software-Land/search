@@ -16,7 +16,7 @@
  */
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -41,7 +41,9 @@ function runChild(args) {
     });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGKILL");
     }, Number(argsTimeoutMs));
     child.stdout.on("data", (d) => { stdout += d; });
@@ -51,7 +53,7 @@ function runChild(args) {
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ code, signal, stdout: stdout.slice(-2000), stderr: stderr.slice(-8000) });
+      resolve({ code, signal, timedOut, stdout: stdout.slice(-2000), stderr: stderr.slice(-8000) });
     });
   });
 }
@@ -98,6 +100,7 @@ async function main() {
       if (values["worker-threads-max"]) args.push("--worker-threads-max", values["worker-threads-max"]);
       if (values["artifact-probe-max"]) args.push("--artifact-probe-max", values["artifact-probe-max"]);
       const started = Date.now();
+      rmSync(childOut, { force: true }); // never attach a previous run's report to this attempt
       process.stderr.write(`\n=== run ${run}/${runs} size ${size} -> ${childOut} ===\n`);
       const res = await runChild(args);
       const wallMs = Date.now() - started;
@@ -114,7 +117,7 @@ async function main() {
         exitCode: res.code,
         signal: res.signal,
         wallMs,
-        timedOut: res.signal === "SIGKILL",
+        timedOut: res.timedOut === true, // harness deadline fired (not any SIGKILL: OOM killer uses the same signal)
         childOut,
         ...(parseError ? { parseError } : {}),
         ...(status === "failed" ? { stderrTail: res.stderr } : {}),

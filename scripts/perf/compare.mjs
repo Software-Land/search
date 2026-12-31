@@ -2,7 +2,9 @@
 /**
  * Compare two run-all.mjs outputs (baseline vs candidate dist checkout),
  * same harness, same machine: per-size/per-query p50 speedups for one
- * mode. Identity mismatches are flagged, never hidden.
+ * mode. Identity mismatches are flagged, never hidden; sizes with no
+ * successful report on either side are reported under `missing`
+ * (usually crash/timeout/OOM) instead of being dropped.
  *
  *   node scripts/perf/compare.mjs --baseline v064.json --candidate main.json --mode sync
  */
@@ -21,13 +23,17 @@ const { values } = parseArgs({
 function load(file) {
   const doc = JSON.parse(readFileSync(file, "utf8"));
   const bySize = new Map();
+  const failedBySize = new Map();
   for (const entry of doc.entries || []) {
-    if (entry.status !== "ok" || !entry.report) continue;
     const size = entry.size;
+    if (entry.status !== "ok" || !entry.report) {
+      failedBySize.set(size, (failedBySize.get(size) || 0) + 1);
+      continue;
+    }
     if (!bySize.has(size)) bySize.set(size, []);
     bySize.get(size).push(entry.report);
   }
-  return { doc, bySize };
+  return { doc, bySize, failedBySize };
 }
 
 function median(xs) {
@@ -40,10 +46,28 @@ const cand = load(values.candidate);
 const mode = values.mode;
 const out = { mode, baselineGitSha: base.doc.gitSha, candidateGitSha: cand.doc.gitSha, sizes: {} };
 
-for (const size of [...base.bySize.keys()].sort((a, b) => a - b)) {
-  if (!cand.bySize.has(size)) continue;
-  const baseReports = base.bySize.get(size);
-  const candReports = cand.bySize.get(size);
+const allSizes = [...new Set([
+  ...base.bySize.keys(), ...cand.bySize.keys(),
+  ...base.failedBySize.keys(), ...cand.failedBySize.keys(),
+])].sort((a, b) => a - b);
+for (const size of allSizes) {
+  const baseReports = base.bySize.get(size) || [];
+  const candReports = cand.bySize.get(size) || [];
+  if (!baseReports.length || !candReports.length) {
+    // A missing side usually means crash/timeout/OOM at this size — surface
+    // it instead of silently dropping the size from the comparison.
+    out.sizes[size] = {
+      geometricMeanP50: null,
+      rows: [],
+      missing: {
+        baseline: baseReports.length === 0,
+        candidate: candReports.length === 0,
+        baselineFailedRuns: base.failedBySize.get(size) || 0,
+        candidateFailedRuns: cand.failedBySize.get(size) || 0,
+      },
+    };
+    continue;
+  }
   const queryIds = Object.keys(baseReports[0].modes[mode]?.queries || {});
   const rows = [];
   for (const qid of queryIds) {

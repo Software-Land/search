@@ -332,16 +332,25 @@ async function main() {
   let noArtifactProbe = null;
   let probeEngine = null;
   if (size <= artifactProbeMax) {
-    probeEngine = SearchEngine.create({
-      schema: SCHEMA,
-      plugins,
-      documentRelationships: authored.documentRelationships ?? null,
-      retriever: "indexed",
-    });
-    const t0 = performance.now();
-    const info = await probeEngine.index(documents);
-    noArtifactProbe = { indexMs: Number((performance.now() - t0).toFixed(1)), indexInfo: info };
-    log(`no-artifact index ${noArtifactProbe.indexMs} ms`);
+    try {
+      // Best-effort secondary probe: a failure here must never discard the
+      // primary measurements above. GC first so leftover state from the
+      // query modes does not inflate the probe's peak pressure.
+      if (typeof globalThis.gc === "function") { globalThis.gc(); globalThis.gc(); }
+      probeEngine = SearchEngine.create({
+        schema: SCHEMA,
+        plugins,
+        documentRelationships: authored.documentRelationships ?? null,
+        retriever: "indexed",
+      });
+      const t0 = performance.now();
+      const info = await probeEngine.index(documents);
+      noArtifactProbe = { indexMs: Number((performance.now() - t0).toFixed(1)), indexInfo: info };
+      log(`no-artifact index ${noArtifactProbe.indexMs} ms`);
+    } catch (probeErr) {
+      noArtifactProbe = { error: String(probeErr?.message || probeErr) };
+      log(`no-artifact probe failed (primary measurements retained): ${noArtifactProbe.error}`);
+    }
   } else {
     noArtifactProbe = { skipped: true, reason: `size ${size} > --artifact-probe-max ${artifactProbeMax}` };
   }
@@ -427,8 +436,9 @@ main().catch((err) => {
   process.stderr.write(`[run-size FAILED phase=${phase}] ${message}\n`);
   // Best-effort error record; argv --out may itself be the problem.
   try {
+    const outIdx = process.argv.indexOf("--out");
     const outArg = process.argv.find((a) => a.startsWith("--out="))?.slice(6)
-      || process.argv[process.argv.indexOf("--out") + 1];
+      || (outIdx >= 0 ? process.argv[outIdx + 1] : undefined);
     if (outArg) {
       writeFileSync(outArg, JSON.stringify({
         harness: "scripts/perf/run-size v1",
