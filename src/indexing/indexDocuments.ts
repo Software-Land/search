@@ -2,7 +2,7 @@ import { tokenize, firstSurfaceToken, DEFAULT_STOP } from "../text/text.js";
 import { canonicalDocumentId } from "../documentId.js";
 import { extractVersionCompactForms, extractDottedSpans, dottedSpanComponentIndexes } from "../text/versionForms.js";
 import { InvalidDocumentError } from "../errors.js";
-import { buildPositionalIndex } from "./positionalIndex.js";
+import { buildPackedPositionalFromDocuments, packedAsPositionalIndex } from "./packedPositional.js";
 import type {
   IndexedDocument,
   ResolvedSchema,
@@ -192,7 +192,10 @@ export function buildIndex(
     for (const t of analyzed.summaryTokens) surfaceVocabulary.add(t);
   }
   const index = { schema: resolveSchema(schema), documents: docs, byId, titleTokenSet, surfaceVocabulary };
-  (index as typeof index & { positional?: ReturnType<typeof buildPositionalIndex> }).positional =
-    buildPositionalIndex(docs);
+  const packedPositional = buildPackedPositionalFromDocuments(docs);
+  (index as typeof index & { positional?: unknown; packedPositional?: unknown }).positional =
+    packedAsPositionalIndex(packedPositional);
+  (index as typeof index & { positional?: unknown; packedPositional?: unknown }).packedPositional =
+    packedPositional;
   return index;
 }
