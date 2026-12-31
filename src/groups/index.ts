@@ -22,4 +22,21 @@ export * from "./groupRanking.js";
 export * from "./groupIndex.js";
 export * from "./groupSession.js";
 export * from "./groupSearch.js";
-export * from "./retrievalDiscovery.js";
+// retrievalDiscovery is PROFILE-ONLY internal (re-review @d3e0ba8: bitmap
+// NO-GO). discoverBlocks/boundFactsForBlock are deliberately NOT exported
+// here — summary-based skipping must stay unreachable from search paths
+// until analyzer-aligned summaries are re-reviewed. Only the index type
+// surface and path-choice helper are re-exported.
+export {
+  BLOCK_SIZE,
+  SPARSE_DF_FRACTION_THRESHOLD,
+  buildBlockDiscovery,
+  chooseDiscoveryPath,
+  sparseEntryEstimate,
+  type BlockDiscoveryIndex,
+  type BlockBound,
+  type DiscoveryAssumptions,
+  type DiscoveryDoc,
+  type DiscoveryResult,
+  type TermBlockData,
+} from "./retrievalDiscovery.js";

@@ -302,7 +302,11 @@ export function stampEvidenceFacts(input: GroupEvidenceInput, out: Int32Array, s
   out[b + F.RETRIEVAL_SCORE_MILLI] = fx(input.retrievalScore);
   // Facts 24-26 (Phase 4-A): production order model, computed by the
   // production predicates themselves — never caller-asserted booleans.
-  const asFv = input as unknown as Parameters<typeof isWeakSingleTokenBodyPack>[0];
+  // N1 (re-review @d3e0ba8): predicates must see the STAMPED class.
+  // isWeakSingleTokenBodyPack requires directClass in {weak,none}; on the
+  // unstamped input a derived-"weak" doc read as absent-class and stamped
+  // fact25=0 (mode-B set diffs, T2b failures). Evaluate on the stamped view.
+  const asFv = { ...input, directClass: dcName } as unknown as Parameters<typeof isWeakSingleTokenBodyPack>[0];
   out[b + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] = (input.equivalentRecallBodyOccurrenceCount || 0) | 0;
   out[b + F.WEAK_PACK_ELIGIBLE] = isWeakSingleTokenBodyPack(asFv) ? 1 : 0;
   out[b + F.EQUIVALENT_BODY_ONLY] = isEquivalentRecallBodyOnly(asFv) ? 1 : 0;

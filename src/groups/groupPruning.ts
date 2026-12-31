@@ -88,8 +88,9 @@ function primaryEligible(related: boolean, strategy: RetainStrategy): boolean {
 
 /**
  * Members of one signature under the production pairwise order (fact tables
- * broadcast). Starts from ordinal-asc order and stable-sorts with the
- * pairwise comparator, mirroring production's group.sort invocation.
+ * broadcast). Starts from ENCOUNTER order (builder slot order; N2 —
+ * the comparator is non-transitive, so the stable base must be the
+ * production candidate-array order) and stable-sorts pairwise.
  */
 export function orderMembersWithinSignature(table: GroupTable, sigId: number): number[] {
   const ot = ordinalOrderTables(table);
@@ -98,7 +99,7 @@ export function orderMembersWithinSignature(table: GroupTable, sigId: number): n
     if ((table.groupSignature[g] as number) !== sigId) continue;
     forEachMember(table, g, (ord) => entries.push(ord));
   }
-  entries.sort((a, b) => a - b);
+  entries.sort((a, b) => (ot.encounter[a] as number) - (ot.encounter[b] as number));
   entries.sort((a, b) => pairwiseOrdinalCmp(ot, a, b));
   return entries;
 }
@@ -172,7 +173,7 @@ export function computeRetainProof(table: GroupTable, input: RetainProofInput): 
       if ((table.groupSignature[g] as number) !== sigId) continue;
       forEachMember(table, g, (ord) => entries.push(ord));
     }
-    entries.sort((a, b) => a - b);
+    entries.sort((a, b) => (ot.encounter[a] as number) - (ot.encounter[b] as number));
     entries.sort((a, b) => pairwiseOrdinalCmp(ot, a, b, input.signal));
     const retainedOrdinals = entries.slice(0, retain);
     materializationTouches += retainedOrdinals.length;

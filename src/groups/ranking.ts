@@ -14,9 +14,26 @@
  * comparator (Phase 4-A, review §1c/1d): rounded score desc, then
  * bodyPhraseCount desc iff BOTH candidates are weak-pack eligible
  * (per-candidate fact 25), then equivalentRecallBodyOccurrenceCount desc
- * iff BOTH are equivalent-body-only (facts 26/24), then ordinal asc.
- * Sorting starts from ordinal-asc member order (stable sort), mirroring
- * production's group.sort(compareScoreThenWeakBodyThenId) invocation.
+ * iff BOTH are equivalent-body-only (facts 26/24), then ordinal asc
+ * (production document-id order proxy).
+ *
+ * N2 (re-review @d3e0ba8): the pairwise comparator is NON-TRANSITIVE on
+ * mixed-eligibility cycles, so stable-sort results depend on input
+ * (ENCOUNTER) order. Encounter order is taken explicitly: member lists
+ * are encounter-ordered (builder slot order = production candidate-array
+ * order) before every pairwise sort, and supernode member lists are
+ * concatenations of RAW encounter bucket lists in SCC-group order,
+ * exactly as production rankSparse builds them. The final comparator
+ * tie-break stays ordinal asc (production idCmp).
+ *
+ * N3 (re-review @d3e0ba8): facade/certified frontiers mirror production
+ * selection exactly — Kosaraju SCC (same iterative DFS/CSR order as
+ * constraints.ts), BinaryMaxHeap with the same better() key, ascending
+ * initial offers, production drain protocol (non-block supernodes
+ * re-offer after each emission; blocks stay active contiguously;
+ * unlock iterates outgoing component edges in CSR order with stamp
+ * dedup). A scan tournament diverges from heap pop order under cyclic
+ * comparisons (7-8/1200 mode-A set diffs).
  */
 import { throwIfAborted } from "../cancel.js";
 import { collectMembers, forEachMember, memberAt, type GroupTable } from "./queryGroups.js";
@@ -35,6 +52,7 @@ export type RankedGroupOrder = {
 
 type SigBucket = {
   sigId: number;
+  membersEncounter: number[]; // ordinals in encounter (builder slot) order — RAW production bucket order
   membersSorted: number[]; // ordinals in within-order
   cursor: number;
 };
@@ -49,6 +67,8 @@ export type OrdinalOrderTables = {
   equivOcc: Int32Array;
   weak: Uint8Array;
   equivOnly: Uint8Array;
+  /** ordinal -> encounter position (builder slot index that carried it). */
+  encounter: Int32Array;
 };
 
 /** Per-ordinal order facts (group feature-set values broadcast to members). */
@@ -65,7 +85,7 @@ export function ordinalOrderTables(table: GroupTable): OrdinalOrderTables {
   for (let g = 0; g < table.groupCount; g++) {
     const fid = table.groupFeatureSet[g] as number;
     const base = fid * EVIDENCE_FACT_COUNT;
-    const sc = table.featureScoreQ6[g] as number;
+    const sc = table.featureScoreQ6[fid] as number; // indexed by feature set (N3-adjacent fix)
     const bp = table.featureFacts[base + F.BODY_PHRASE_COUNT] as number;
     const eo = table.featureFacts[base + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] as number;
     const wk = (table.featureFacts[base + F.WEAK_PACK_ELIGIBLE] as number) !== 0;
@@ -77,7 +97,12 @@ export function ordinalOrderTables(table: GroupTable): OrdinalOrderTables {
       }
     });
   }
-  return { score, phrase, equivOcc, weak, equivOnly };
+  const encounter = new Int32Array(maxOrd).fill(-1);
+  for (let slot = 0; slot < table.docOrdinals.length; slot++) {
+    const ord = table.docOrdinals[slot] as number;
+    if (ord >= 0 && ord < maxOrd) encounter[ord] = slot;
+  }
+  return { score, phrase, equivOcc, weak, equivOnly, encounter };
 }
 
 /** Production pairwise comparator over ordinals (see kernel compareWithinScore). */
@@ -112,9 +137,12 @@ export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
   for (const [sigId, groups] of bySig) {
     const members: number[] = [];
     for (const g of groups) members.push(...collectMembers(table, g));
-    members.sort((a, b) => a - b); // stable base: ordinal asc (production invocation order mirror)
+    // N2: stable base = ENCOUNTER order (slot order), mirroring production
+    // candidate-array order fed to group.sort / the supernode concat sort.
+    members.sort((a, b) => (ot.encounter[a] as number) - (ot.encounter[b] as number));
+    const membersEncounter = members.slice();
     members.sort((a, b) => pairwiseOrdinalCmp(ot, a, b));
-    buckets.push({ sigId, membersSorted: members, cursor: 0 });
+    buckets.push({ sigId, membersEncounter, membersSorted: members, cursor: 0 });
   }
   return buckets;
 }
@@ -167,12 +195,136 @@ export function tarjanScc(n: number, edges: Uint32Array, edgeCount: number): num
   return result;
 }
 
+/** Binary max-heap mirroring src/ranking/rankHeap.ts BinaryMaxHeap exactly
+ *  (up/down sift order matters under cyclic better() keys — N3). */
+export class BinaryMaxHeap<T> {
+  private readonly data: T[] = [];
+  constructor(private readonly better: (a: T, b: T) => boolean) {}
+  get size() { return this.data.length; }
+  push(item: T) { this.data.push(item); this.up(this.data.length - 1); }
+  pop(): T {
+    const data = this.data;
+    const top = data[0] as T;
+    const last = data.pop();
+    if (data.length && last !== undefined) { data[0] = last; this.down(0); }
+    return top;
+  }
+  private up(i: number) {
+    const data = this.data; const { better } = this;
+    while (i > 0) {
+      const par = (i - 1) >> 1;
+      if (!better(data[i] as T, data[par] as T)) break;
+      const tmp = data[i] as T; data[i] = data[par] as T; data[par] = tmp; i = par;
+    }
+  }
+  private down(i: number) {
+    const data = this.data; const { better } = this;
+    const n = data.length;
+    while (true) {
+      let best = i;
+      const l = i * 2 + 1; const r = l + 1;
+      if (l < n && better(data[l] as T, data[best] as T)) best = l;
+      if (r < n && better(data[r] as T, data[best] as T)) best = r;
+      if (best === i) break;
+      const tmp = data[i] as T; data[i] = data[best] as T; data[best] = tmp; i = best;
+    }
+  }
+}
+
+/** Bucket adjacency in production edge-append order (lexicographic pair
+ *  scan), as adjacency + reverse-adjacency lists. */
+export function bucketAdjacency(edges: readonly number[], n: number): { adj: number[][]; radj: number[][] } {
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const radj: number[][] = Array.from({ length: n }, () => []);
+  for (let e = 0; e + 1 < edges.length; e += 2) {
+    const u = edges[e] as number; const v = edges[e + 1] as number;
+    (adj[u] as number[]).push(v);
+    (radj[v] as number[]).push(u);
+  }
+  return { adj, radj };
+}
+
+/** Kosaraju mirror of production constraints.ts kosaraju(): iterative DFS
+ *  pass 1 (finish order) then pass 2 on reverse graph assigning component
+ *  ids in discovery order; groups built with members ascending. */
+export function kosarajuScc(n: number, adj: number[][], radj: number[][]): { comp: Int32Array; groups: number[][] } {
+  const seen = new Array<boolean>(n).fill(false);
+  const order: number[] = [];
+  const stackU: number[] = [];
+  const stackK: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (seen[i]) continue;
+    seen[i] = true;
+    stackU.push(i); stackK.push(0);
+    while (stackU.length) {
+      const u = stackU[stackU.length - 1] as number;
+      const k = stackK[stackK.length - 1] as number;
+      const nbrs = adj[u] as number[];
+      if (k < nbrs.length) {
+        const v = nbrs[k] as number;
+        stackK[stackK.length - 1] = k + 1;
+        if (!seen[v]) { seen[v] = true; stackU.push(v); stackK.push(0); }
+      } else { stackU.pop(); stackK.pop(); order.push(u); }
+    }
+  }
+  const comp = new Int32Array(n).fill(-1);
+  let cid = 0;
+  for (let i = order.length - 1; i >= 0; i--) {
+    const root = order[i] as number;
+    if (comp[root] !== -1) continue;
+    const id = cid++;
+    comp[root] = id;
+    stackU.push(root); stackK.push(0);
+    while (stackU.length) {
+      const u = stackU[stackU.length - 1] as number;
+      const k = stackK[stackK.length - 1] as number;
+      const nbrs = radj[u] as number[];
+      if (k < nbrs.length) {
+        const v = nbrs[k] as number;
+        stackK[stackK.length - 1] = k + 1;
+        if (comp[v] === -1) { comp[v] = id; stackU.push(v); stackK.push(0); }
+      } else { stackU.pop(); stackK.pop(); }
+    }
+  }
+  const groups: number[][] = Array.from({ length: cid }, () => []);
+  for (let i = 0; i < n; i++) (groups[comp[i] as number] as number[]).push(i);
+  return { comp, groups };
+}
+
+/**
+ * Component indegrees + unlock iteration mirroring production:
+ * forEachOutgoingComponent visits successors by iterating group members
+ * ascending, then each member's outgoing edges in CSR (append) order,
+ * deduped per unlock via a stamp.
+ */
+export function componentIndegrees(
+  comp: Int32Array, groups: number[][], adj: number[][], nSuper: number,
+): Int32Array {
+  const indeg = new Int32Array(nSuper);
+  const marks = new Int32Array(nSuper);
+  let generation = 0;
+  const visit = (g: number) => {
+    generation += 1;
+    for (const u of groups[g] as number[]) {
+      for (const v of adj[u] as number[]) {
+        const b = comp[v] as number;
+        if (b === g || marks[b] === generation) continue;
+        marks[b] = generation;
+        indeg[b] = (indeg[b] as number) + 1;
+      }
+    }
+  };
+  for (let g = 0; g < nSuper; g++) visit(g);
+  return indeg;
+}
+
 export function rankGroups(
   table: GroupTable,
   compareSignatures: SignatureComparator,
   scoreOfOrdinalHint: (sigId: number) => { scoreQ6: number; bodyPhraseCount: number },
   limit: number,
 ): RankedGroupOrder {
+  void scoreOfOrdinalHint;
   const buckets = buildSignatureBuckets(table);
   const ot = ordinalOrderTables(table);
   const B = buckets.length;
@@ -186,78 +338,70 @@ export function rankGroups(
       else if (cmp > 0) edges.push(q, p);
     }
   }
-  const comps = tarjanScc(B, new Uint32Array(edges), edges.length / 2);
-  // Supernodes: each SCC. Indegrees over condensation.
-  const compOf = new Int32Array(B);
-  comps.forEach((c, i) => c.forEach((b) => { compOf[b] = i; }));
+  const { adj, radj } = bucketAdjacency(edges, B);
+  const { comp: compOf, groups: comps } = kosarajuScc(B, adj, radj);
   const nSuper = comps.length;
-  const indeg = new Int32Array(nSuper);
-  const adjSuper: number[][] = Array.from({ length: nSuper }, () => []);
-  const seenEdge = new Set<number>();
-  for (let e = 0; e < edges.length; e += 2) {
-    const a = compOf[edges[e] as number] as number;
-    const b = compOf[edges[e + 1] as number] as number;
-    if (a === b) continue;
-    const key = a * 1_000_003 + b;
-    if (seenEdge.has(key)) continue;
-    seenEdge.add(key);
-    (adjSuper[a] as number[]).push(b);
-    indeg[b] = (indeg[b] as number) + 1;
-  }
-  // Block member lists sorted by within-order across buckets in the SCC.
+  const indeg = componentIndegrees(compOf, comps, adj, nSuper);
   type Super = { isBlock: boolean; members: number[]; cursor: number; sigIds: number[] };
   const supers: Super[] = comps.map((comp) => {
     if (comp.length === 1) {
       const bk = buckets[comp[0] as number] as SigBucket;
       return { isBlock: false, members: bk.membersSorted, cursor: 0, sigIds: [bk.sigId] };
     }
+    // Production: concat RAW bucket member lists in group order, one sort.
     const all: number[] = [];
-    for (const b of comp) {
-      const bk = buckets[b] as SigBucket;
-      for (const ord of bk.membersSorted) all.push(ord);
-    }
-    all.sort((a, b) => a - b);
+    for (const b of comp) for (const ord of (buckets[b] as SigBucket).membersEncounter) all.push(ord);
     all.sort((a, b) => pairwiseOrdinalCmp(ot, a, b));
     return { isBlock: true, members: all, cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
   });
 
-  const keyOrd = (s: Super): number => s.members[s.cursor] as number;
-  const better = (ga: number, gb: number): boolean => {
-    const a = supers[ga] as Super; const b = supers[gb] as Super;
-    return pairwiseOrdinalCmp(ot, keyOrd(a), keyOrd(b)) < 0;
+  // Production drain protocol (rankSparse): heap keyed by supernode head
+  // under the pairwise comparator; non-block supernodes re-offer after
+  // every emission; blocks stay active until exhausted; unlock offers
+  // newly-ready successors in outgoing-component iteration order.
+  const keyOrd = (g: number): number => {
+    const sup = supers[g] as Super;
+    return sup.members[sup.isBlock ? 0 : sup.cursor] as number;
   };
-  // Simple frontier selection (prototype): linear scan for best ready supernode.
-  // Production uses a binary heap (cf. BinaryMaxHeap in rankHeap.ts).
-  const ready = new Set<number>();
-  for (let i = 0; i < nSuper; i++) if (indeg[i] === 0) ready.add(i);
-  const ordinals: number[] = [];
-  const cycles: number[][] = [];
-  let guard = 0;
-  while (ready.size && guard++ < 1_000_000) {
-    let best = -1;
-    for (const g of ready) if (best < 0 || better(g, best)) best = g;
-    ready.delete(best);
-    const sup = supers[best] as Super;
-    if (sup.isBlock && sup.members.length > 1) {
-      cycles.push(sup.sigIds.slice());
-      for (const ord of sup.members) ordinals.push(ord);
-      sup.cursor = sup.members.length;
-    } else {
-      ordinals.push(sup.members[sup.cursor] as number);
-      sup.cursor++;
-      if (sup.cursor < sup.members.length) ready.add(best);
-    }
-    if (sup.cursor >= sup.members.length) {
-      for (const h of adjSuper[best] as number[]) {
+  const heap = new BinaryMaxHeap<number>((ga, gb) => pairwiseOrdinalCmp(ot, keyOrd(ga), keyOrd(gb)) < 0);
+  const inHeap = new Uint8Array(nSuper);
+  const offer = (g: number) => { if (!inHeap[g]) { inHeap[g] = 1; heap.push(g); } };
+  const marks = new Int32Array(nSuper);
+  let generation = 0;
+  const unlock = (g: number) => {
+    generation += 1;
+    for (const u of comps[g] as number[]) {
+      for (const v of adj[u] as number[]) {
+        const h = compOf[v] as number;
+        if (h === g || marks[h] === generation) continue;
+        marks[h] = generation;
         indeg[h] = (indeg[h] as number) - 1;
-        if (indeg[h] === 0) ready.add(h);
+        if (indeg[h] === 0) offer(h);
       }
     }
-    if (ordinals.length >= limit && !sup.isBlock) break;
-    if (ordinals.length >= limit && sup.isBlock) {
-      // Block already emitted whole; stop after it to mirror rankSparse.
-      if (ordinals.length >= limit) break;
+  };
+  for (let g = 0; g < nSuper; g++) if (indeg[g] === 0) offer(g);
+  const ordinals: number[] = [];
+  const cycles: number[][] = [];
+  let active: number | null = null;
+  let done = false;
+  while (!done && (active !== null || heap.size)) {
+    if (active === null) {
+      active = heap.pop();
+      inHeap[active] = 0;
     }
+    const sup = supers[active] as Super;
+    if (sup.isBlock && sup.cursor === 0 && sup.members.length > 1) cycles.push(sup.sigIds.slice());
+    ordinals.push(sup.members[sup.cursor] as number);
+    sup.cursor += 1;
+    if (sup.cursor < sup.members.length) {
+      if (!sup.isBlock) { offer(active); active = null; }
+      if (ordinals.length >= limit && !sup.isBlock) done = true;
+      continue;
+    }
+    unlock(active);
+    active = null;
+    if (ordinals.length >= limit) done = true;
   }
   return { ordinals, cycles, signatureCount: B, bucketCompares, materialized: ordinals.length };
 }
@@ -405,23 +549,11 @@ export function rankGroupsCertified(
       else if (cmp > 0) edges.push(q, p);
     }
   }
-  const comps = tarjanScc(B, new Uint32Array(edges), edges.length / 2);
-  const compOf = new Int32Array(B);
-  comps.forEach((c, i) => c.forEach((b) => { compOf[b] = i; }));
+  const { adj, radj } = bucketAdjacency(edges, B);
+  const { comp: compOf, groups: comps } = kosarajuScc(B, adj, radj);
   const nSuper = comps.length;
-  const indeg = new Int32Array(nSuper);
-  const adjSuper: number[][] = Array.from({ length: nSuper }, () => []);
-  const seenEdge = new Set<number>();
-  for (let e = 0; e < edges.length; e += 2) {
-    const a = compOf[edges[e] as number] as number;
-    const b = compOf[edges[e + 1] as number] as number;
-    if (a === b) continue;
-    const key = a * 1000003 + b;
-    if (seenEdge.has(key)) continue;
-    seenEdge.add(key);
-    (adjSuper[a] as number[]).push(b);
-    indeg[b] = (indeg[b] as number) + 1;
-  }
+  const indeg = componentIndegrees(compOf, comps, adj, nSuper);
+  const encounter = ordinalOrderTables(table).encounter;
   // Phase 4-A emission model: under the production PAIRWISE comparator,
   // feature-set segments are NOT contiguous in sorted order (pairwise falls
   // through to ordinal for mixed-eligibility pairs, interleaving segments).
@@ -432,23 +564,28 @@ export function rankGroupsCertified(
   // production group.sort invocation), materializing only members inside
   // the required prefix and counting the rest. Materialization savings are
   // preserved; per-member counting replaces segment-bulk counting.
-  type Member = { seg: SegState; idx: number; ord: number };
+  type Member = { seg: SegState; idx: number; ord: number; bo: number };
   type SupFull = { isBlock: boolean; sigIds: number[]; members: Member[]; total: number; cursor: number };
   const supers: SupFull[] = comps.map((comp) => {
     const members: Member[] = [];
     const memberSigs: number[] = [];
     let total = 0;
+    let bo = 0;
     for (const b of comp) {
       const sid = sigIds[b] as number;
       memberSigs.push(sid);
       for (const seg of segsBySig.get(sid) as SegState[]) {
         total += seg.size;
         for (let idx = 0; idx < seg.size; idx++) {
-          members.push({ seg, idx, ord: memberAt(table, seg.gid, idx) });
+          members.push({ seg, idx, ord: memberAt(table, seg.gid, idx), bo });
         }
       }
+      bo += 1;
     }
-    members.sort((x, y) => x.ord - y.ord);
+    // N2/N3: stable base mirrors production block sort exactly: RAW bucket
+    // lists concatenated in SCC-group order (bucket-major), encounter order
+    // within each bucket. NOT global encounter (differs under cycles).
+    members.sort((x, y) => x.bo - y.bo || (encounter[x.ord] as number) - (encounter[y.ord] as number));
     members.sort((x, y) => segKeyCmp(x.seg, x.ord, y.seg, y.ord));
     return { isBlock: comp.length > 1, sigIds: memberSigs, members, total, cursor: 0 };
   });
@@ -484,47 +621,53 @@ export function rankGroupsCertified(
     if (seg.related) relatedEmitted++;
   };
 
-  const ready = new Set<number>();
-  for (let i = 0; i < nSuper; i++) if (indeg[i] === 0) ready.add(i);
+  // N3: production heap drain (see rankGroups). Prefix stopping only
+  // truncates emission; the drain sequence up to the stop is production's.
+  const keyMember = (g: number): Member => {
+    const sup = supers[g] as SupFull;
+    return sup.members[sup.isBlock ? 0 : sup.cursor] as Member;
+  };
+  const heap = new BinaryMaxHeap<number>((ga, gb) => {
+    const a = keyMember(ga); const b = keyMember(gb);
+    return segKeyCmp(a.seg, a.ord, b.seg, b.ord) < 0;
+  });
+  const inHeap = new Uint8Array(nSuper);
+  const offer = (g: number) => { if (!inHeap[g]) { inHeap[g] = 1; heap.push(g); } };
+  for (let g = 0; g < nSuper; g++) if (indeg[g] === 0) offer(g);
+  const marks = new Int32Array(nSuper);
+  let generation = 0;
   const unlock = (g: number) => {
-    for (const h of adjSuper[g] as number[]) {
-      indeg[h] = (indeg[h] as number) - 1;
-      if (indeg[h] === 0) ready.add(h);
+    generation += 1;
+    for (const u of comps[g] as number[]) {
+      for (const v of adj[u] as number[]) {
+        const h = compOf[v] as number;
+        if (h === g || marks[h] === generation) continue;
+        marks[h] = generation;
+        indeg[h] = (indeg[h] as number) - 1;
+        if (indeg[h] === 0) offer(h);
+      }
     }
   };
 
   let exhausted = false;
   let guard = 0;
+  let active: number | null = null;
   while (!targetsMet()) {
-    if (!ready.size) { exhausted = true; break; }
+    if (active === null && !heap.size) { exhausted = true; break; }
     if (++guard > 50_000_000) throw new Error("certified ranking did not terminate");
-    // Frontier: best head member by pairwise order (scan in ready-insertion
-    // order, mirroring production's deterministic heap key comparisons).
-    let bestG = -1;
-    let bestM: Member | null = null;
-    for (const g of ready) {
-      const sup = supers[g] as SupFull;
-      const m = sup.members[sup.cursor] as Member;
-      if (!bestM || segKeyCmp(m.seg, m.ord, bestM.seg, bestM.ord) < 0) {
-        bestM = m;
-        bestG = g;
-      }
+    if (active === null) {
+      active = heap.pop();
+      inHeap[active] = 0;
     }
-    const sup = supers[bestG] as SupFull;
-    if (sup.isBlock) {
-      // Cycle blocks emit whole (production rankSparse block semantics).
-      while (sup.cursor < sup.members.length) {
-        emitMember(sup.members[sup.cursor] as Member);
-        sup.cursor++;
-      }
-    } else {
-      emitMember(sup.members[sup.cursor] as Member);
-      sup.cursor++;
+    const sup = supers[active] as SupFull;
+    emitMember(sup.members[sup.cursor] as Member);
+    sup.cursor += 1;
+    if (sup.cursor < sup.members.length) {
+      if (!sup.isBlock) { offer(active); active = null; }
+      continue;
     }
-    if (sup.cursor >= sup.members.length) {
-      ready.delete(bestG);
-      unlock(bestG);
-    }
+    unlock(active);
+    active = null;
   }
   const totalAll = sigIds.reduce((s, id) => s + ((segsBySig.get(id) as SegState[]).reduce((a, x) => a + x.size, 0)), 0);
   if (emitted >= totalAll) exhausted = true;

@@ -258,6 +258,15 @@ export function boundFactsForBlock(
  * assumption is unmet or any term summary is absent: all union blocks are
  * returned as candidates with mode "fail-closed" flagged via failReason so
  * callers can distinguish "skip nothing" from a proof.
+ *
+ * PROFILE-ONLY (re-review @d3e0ba8, bitmap NO-GO): this function is NOT
+ * exported from the barrel (index.ts) and must never be called from a
+ * search path. `internalAssumptions` is a profile/self-test harness
+ * attestation only — there is intentionally no caller-facing gating
+ * boolean that enables skipping; search-path wiring must re-derive
+ * eligibility from analyzer-aligned summaries (Phase 5 task 2) under a
+ * future reviewed API. Fail-closed plumbing is preserved: unmet internal
+ * assumptions or unknown terms return every union block unskipped.
  */
 export function discoverBlocks(
   index: BlockDiscoveryIndex,
@@ -265,7 +274,8 @@ export function discoverBlocks(
   opts: {
     thresholdScoreQ6: number;
     relatedNeeded: boolean;
-    assumptions: DiscoveryAssumptions;
+    /** Profile/self-test harness attestation ONLY (not a search-path gate). */
+    internalAssumptions: DiscoveryAssumptions;
   },
 ): DiscoveryResult {
   const words = Math.ceil(index.blockCount / 32);
@@ -285,7 +295,7 @@ export function discoverBlocks(
       wordsProcessed++;
     }
   }
-  const fail = assumptionsFail(opts.assumptions);
+  const fail = assumptionsFail(opts.internalAssumptions);
   const candidates: number[] = [];
   let skipped = 0;
   let entries = 0;
@@ -302,7 +312,7 @@ export function discoverBlocks(
     if (opts.relatedNeeded && index.blockRelated[b] === 1) {
       candidates.push(b); entries += blockEntries; continue;
     }
-    const bound = boundFactsForBlock(index, terms, b, opts.assumptions);
+    const bound = boundFactsForBlock(index, terms, b, opts.internalAssumptions);
     if (!bound) { candidates.push(b); entries += blockEntries; continue; }
     if (bound.scoreQ6 < opts.thresholdScoreQ6) { skipped++; continue; }
     candidates.push(b);

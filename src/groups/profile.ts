@@ -612,7 +612,7 @@ async function profilePhase4(): Promise<AnyRec> {
       const denseSamples: number[] = [];
       for (let r = 0; r < 7; r++) {
         const t0 = performance.now();
-        denseRes = discoverBlocks(discoveryIndex, terms, { thresholdScoreQ6: thresholdQ6, relatedNeeded, assumptions }) as unknown as AnyRec;
+        denseRes = discoverBlocks(discoveryIndex, terms, { thresholdScoreQ6: thresholdQ6, relatedNeeded, internalAssumptions: assumptions }) as unknown as AnyRec;
         if (r >= 2) denseSamples.push(performance.now() - t0);
       }
       const denseMs = p50(denseSamples);

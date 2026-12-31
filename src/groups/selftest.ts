@@ -99,91 +99,31 @@ function bruteRequiredRows(
   relatedLimit: number,
   strategy: "hybrid" | "separate",
 ): CertifiedRow[] {
-  type M = { ord: number; sig: number; score: number; bp: number; related: boolean; equivOcc: number; weak: boolean; equivOnly: boolean };
-  // Production pairwise order (Phase 4-A): oracle mirrors it on raw facts.
-  const pairCmp = (x: M, y: M): number => {
-    if (x.score !== y.score) return y.score - x.score;
-    if (x.weak && y.weak && x.bp !== y.bp) return y.bp - x.bp;
-    if (x.equivOnly && y.equivOnly && x.equivOcc !== y.equivOcc) return y.equivOcc - x.equivOcc;
-    return x.ord - y.ord;
-  };
-  const members: M[] = [];
+  // Production-faithful full order via rankGroups (Kosaraju + heap drain,
+  // N2/N3). The previous global pairwise-sort oracle was NOT production
+  // semantics under cyclic comparisons (re-review @d3e0ba8 N3); ground
+  // truth vs the real ranker is blocks 11/15. This oracle now checks
+  // certified prefix/materialization accounting against the full order.
+  const relatedOf = new Map<number, boolean>();
+  let total = 0;
   for (let g = 0; g < table.groupCount; g++) {
     const fid = table.groupFeatureSet[g] as number;
-    const sig = table.groupSignature[g] as number;
-    const base = fid * EVIDENCE_FACT_COUNT;
-    const related = (table.featureFacts[base + F.RELEVANCE_KIND] as number) === 1;
-    for (const ord of collectMembers(table, g)) {
-      members.push({ ord, sig, score: table.featureScoreQ6[fid] as number, bp: table.featureFacts[base + F.BODY_PHRASE_COUNT] as number, related,
-        equivOcc: table.featureFacts[base + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] as number,
-        weak: (table.featureFacts[base + F.WEAK_PACK_ELIGIBLE] as number) === 1,
-        equivOnly: (table.featureFacts[base + F.EQUIVALENT_BODY_ONLY] as number) === 1 });
-    }
+    const related = (table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.RELEVANCE_KIND] as number) === 1;
+    total += table.groupLength[g] as number;
+    for (const ord of collectMembers(table, g)) relatedOf.set(ord, related);
   }
-  const sigIds = [...new Set(members.map((m) => m.sig))];
-  const sIdx = new Map(sigIds.map((s, i) => [s, i] as const));
-  const edges: number[] = [];
-  for (let p = 0; p < sigIds.length; p++) for (let q = p + 1; q < sigIds.length; q++) {
-    const c = compare(sigIds[p] as number, sigIds[q] as number);
-    if (c < 0) edges.push(p, q); else if (c > 0) edges.push(q, p);
-  }
-  const comps = tarjanScc(sigIds.length, new Uint32Array(edges), edges.length / 2);
-  const compOf = new Map<number, number>();
-  comps.forEach((c, i) => c.forEach((b) => compOf.set(sigIds[b] as number, i)));
-  type Sup = { members: M[]; isBlock: boolean };
-  const supers: Sup[] = comps.map((comp) => {
-    const ms = members.filter((m) => comp.some((b) => sigIds[b] === m.sig));
-    ms.sort((x, y) => x.ord - y.ord);
-    ms.sort(pairCmp);
-    return { members: ms, isBlock: comp.length > 1 };
-  });
-  const indeg = new Int32Array(supers.length);
-  const adj: number[][] = supers.map(() => []);
-  const seen = new Set<string>();
-  for (let e = 0; e < edges.length; e += 2) {
-    const a = compOf.get(sigIds[edges[e] as number] as number) as number;
-    const b = compOf.get(sigIds[edges[e + 1] as number] as number) as number;
-    if (a === b || seen.has(`${a}:${b}`)) continue;
-    seen.add(`${a}:${b}`);
-    (adj[a] as number[]).push(b); indeg[b] = (indeg[b] as number) + 1;
-  }
-  const ready = new Set<number>();
-  supers.forEach((_, i) => { if (indeg[i] === 0) ready.add(i); });
-  const cursors = supers.map(() => 0);
+  const full = rankGroups(table, compare, () => ({ scoreQ6: 0, bodyPhraseCount: 0 }), total);
   const rows: CertifiedRow[] = [];
-  let rank = 0, prim = 0, rel = 0;
-  const elig = (related: boolean) => strategy === "hybrid" || !related;
-  let guard = 0;
-  while (ready.size && guard++ < 1_000_000) {
-    let bestG = -1;
-    for (const g of ready) {
-      if (bestG < 0) { bestG = g; continue; }
-      const a = (supers[g] as Sup).members[cursors[g] as number] as M;
-      const b = (supers[bestG] as Sup).members[cursors[bestG] as number] as M;
-      if (pairCmp(a, b) < 0) bestG = g;
-    }
-    const sup = supers[bestG] as Sup;
-    const emitOne = () => {
-      const m = sup.members[cursors[bestG] as number] as M;
-      cursors[bestG] = (cursors[bestG] as number) + 1;
-      rank++;
-      const isP = elig(m.related);
-      const takeP = isP && prim < limit;
-      const takeR = m.related && rel < relatedLimit;
-      if (isP) prim++;
-      if (m.related) rel++;
-      if (takeP || takeR) rows.push({ ordinal: m.ord, rank, related: m.related });
-    };
-    if (sup.isBlock) { while ((cursors[bestG] as number) < sup.members.length) emitOne(); }
-    else emitOne();
-    if ((cursors[bestG] as number) >= sup.members.length) {
-      ready.delete(bestG);
-      for (const h of adj[bestG] as number[]) { indeg[h] = (indeg[h] as number) - 1; if (indeg[h] === 0) ready.add(h); }
-    }
-    if (prim >= limit && rel >= relatedLimit) break;
-    if (prim >= limit && members.every((m) => !elig(m.related) || true) && rel >= relatedLimit) break;
+  let prim = 0, rel = 0;
+  for (let i = 0; i < full.ordinals.length; i++) {
+    const ord = full.ordinals[i] as number;
+    const related = relatedOf.get(ord) === true;
+    const eligP = strategy === "hybrid" || !related;
+    let req = false;
+    if (eligP && prim < limit) { prim++; req = true; }
+    if (related && rel < relatedLimit) { rel++; req = true; }
+    if (req) rows.push({ ordinal: ord, rank: i + 1, related });
   }
-  void sIdx;
   return rows;
 }
 
@@ -788,7 +728,7 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
         }
         // (b) no required doc in a skipped block.
         const res = discoverBlocks(index, qTerms, {
-          thresholdScoreQ6: threshold, relatedNeeded: rel > 0, assumptions,
+          thresholdScoreQ6: threshold, relatedNeeded: rel > 0, internalAssumptions: assumptions,
         });
         if (res.skippedBlocks > 0) trialsWithSkips++;
         const cand = new Set(res.candidateBlocks);
@@ -803,8 +743,8 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
         { ordinal: 0, titleTokens: ["alpha"], bodyTokens: ["alpha", "beta"] },
         { ordinal: 1, titleTokens: ["gamma"], bodyTokens: ["beta"] },
       ]);
-      const fc1 = discoverBlocks(idx2, ["alpha"], { thresholdScoreQ6: 999_000_000, relatedNeeded: false, assumptions: { ...assumptions, completeLiterals: false } });
-      const fc2 = discoverBlocks(idx2, ["nosuchterm"], { thresholdScoreQ6: 0, relatedNeeded: false, assumptions });
+      const fc1 = discoverBlocks(idx2, ["alpha"], { thresholdScoreQ6: 999_000_000, relatedNeeded: false, internalAssumptions: { ...assumptions, completeLiterals: false } });
+      const fc2 = discoverBlocks(idx2, ["nosuchterm"], { thresholdScoreQ6: 0, relatedNeeded: false, internalAssumptions: assumptions });
       const fc3 = boundFactsForBlock(idx2, ["nosuchterm"], 0, assumptions);
       check("discovery fails closed (assumptions unmet / unknown term)",
         fc1.mode === "fail-closed" && fc1.skippedBlocks === 0 && fc2.mode === "fail-closed" && fc3 === null,
@@ -1067,7 +1007,7 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
         const tab = buildQueryGroups(factsFor(rows), Int32Array.from(fvs.map((_, i) => i)), n);
         const repHit = new Map<number, ReturnType<typeof hitOf>>();
         for (const b of buildSignatureBuckets(tab)) {
-          const repOrd = b.membersSorted[0] as number;
+          const repOrd = b.membersEncounter[0] as number; // production rep = first encounter member
           repHit.set(b.sigId, hitOf(fvs[repOrd] as FeatureVector, repOrd));
         }
         const cmpSigs = (a: number, b: number) =>
@@ -1102,6 +1042,212 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       check("differential non-vacuous: skipped>0 in trials (P1 actually skips)",
         trialsWithSkipped >= 200 && skippedTotal > 0,
         `trialsWithSkipped=${trialsWithSkipped}/${TRIALS} skipped=${skippedTotal}/${matchesTotal}`);
+    }
+    // (15) Re-review @d3e0ba8 modes A/B/C (N1/N2/N3 gate evidence):
+    // >=1000 trials each vs production, 0 violations, non-vacuity asserted.
+    // A: stamped-class facts, ordinal encounter (block 11 recipe, fresh seed).
+    // B: producer-stamped facts from inputs WITHOUT directClass (derived-class
+    //    mode; N1 regression — predicates must see the stamped class).
+    // C: mode A facts with SHUFFLED encounter order (N2): production receives
+    //    candidates in shuffled order; kernel builder slots are shuffled.
+    {
+      const mkFv15 = (over: Partial<FeatureVector> = {}): FeatureVector => ({
+        exactTitleMatch: false, exactTitleTokenMatch: false, typedSurfaceTitleMatch: false,
+        titleCoverage: 0, queryCoverage: 0, titlePrefixQuality: 0, contextualTitlePrefix: false,
+        matchedPrefixTokens: [], activeFinalPrefix: null, completedTitleToken: null,
+        unmatchedTitleTokensAfter: 0, titleSequenceTightness: 0, contextualPrefixQuality: 0,
+        configuredConceptMatch: false,
+        configuredConceptFieldEvidence: { title: false, summary: false, body: false },
+        morphologyMatch: false, typoDistance: 0, versionMatch: false,
+        shortLiteralLeadMatch: false, dottedSpanComponentTitleMatch: false, phraseAdjacency: 0,
+        bodyLexicalMatch: 0, lexicalConceptCoverage: 0, coverageConceptCount: 1,
+        ordinaryEquivalenceBodyMatch: false, titleTokenCount: 5, configuredFormEvidence: 0,
+        configuredFormCoverage: 0, configuredFormBodyMatch: false, canonicalKeyTitle: false,
+        queryTokenCount: 1, normalizedQueryPhrase: "", matchingPhraseKey: null,
+        bodyPhraseCount: 0, bodyPhraseFrequency: 0, titlePhraseFrequency: 0,
+        summaryPhraseFrequency: 0, exactTitleOrSummaryPhrase: false,
+        equivalentRecallBodyOccurrenceCount: 0, directBodyOccurrenceCount: 0,
+        relationshipStrength: 0, relationshipType: null, relationshipSourceId: null,
+        retrievalScore: 0, relevanceKind: "direct", directClass: "none",
+        ...over,
+      });
+      const hit15 = (fv: FeatureVector, ord: number) => ({
+        document: { id: `d${String(ord).padStart(4, "0")}` },
+        features: fv,
+        retrievalSources: [],
+        score: Number(scoreFeatures(fv).toFixed(6)),
+      }) as unknown as Parameters<typeof rankCandidates>[0][number];
+      const rng15 = mulberry(20261231);
+      const pick15 = <T,>(arr: readonly T[]): T => arr[Math.floor(rng15() * arr.length)] as T;
+      const qcE = [0, 0.5, 0.6666, 0.6667, 0.9986, 0.999, 1] as const;
+      const tcE = [0, 0.5, 0.7996, 0.8, 0.8003, 1] as const;
+      const gen15 = (t: number): FeatureVector[] => {
+        const shape = t % 4;
+        const tpls: Array<(i: number) => FeatureVector> =
+          shape === 0 ? [
+            (i) => mkFv15({ bodyLexicalMatch: 0.5, directClass: "weak", retrievalScore: 1, bodyPhraseCount: i % 6, directBodyOccurrenceCount: i % 3 }),
+            (i) => mkFv15({ bodyLexicalMatch: 0.5, directClass: "weak", morphologyMatch: true, retrievalScore: 1, bodyPhraseCount: (i * 2) % 7, directBodyOccurrenceCount: i % 2 }),
+            (i) => mkFv15({ bodyLexicalMatch: 0.5, directClass: "none", retrievalScore: 1, bodyPhraseCount: (i * 3) % 5 }),
+          ] : shape === 1 ? [
+            (i) => mkFv15({ equivalentRecallMatch: true, equivalentRecallBodyMatch: true, equivalentRecallScore: 0.5, retrievalScore: 1, directClass: "weak", equivalentRecallBodyOccurrenceCount: i % 7, directBodyOccurrenceCount: i % 3 }),
+            (i) => mkFv15({ equivalentRecallMatch: true, equivalentRecallBodyMatch: true, equivalentRecallScore: 0.5, retrievalScore: 1, directClass: "none", equivalentRecallBodyOccurrenceCount: (i * 2) % 5 }),
+            (i) => mkFv15({ equivalentRecallMatch: true, equivalentRecallTitleMatch: true, equivalentRecallScore: 0.5, retrievalScore: 1, equivalentRecallBodyOccurrenceCount: i % 4 }),
+          ] : shape === 2 ? [
+            (i) => mkFv15({ queryTokenCount: 3, coverageConceptCount: 3, queryCoverage: pick15(qcE), titleCoverage: pick15(tcE), titlePrefixQuality: pick15(qcE), bodyLexicalMatch: 0.6667, lexicalConceptCoverage: 1, directClass: "moderate", titleTokenCount: 3, retrievalScore: pick15([0.4999, 0.5004, 0.9999, 1.0001, 1] as const), relevanceKind: "direct" }),
+            (i) => mkFv15({ queryTokenCount: 3, coverageConceptCount: 3, queryCoverage: pick15(qcE), titleCoverage: pick15(tcE), bodyLexicalMatch: 0.6667, lexicalConceptCoverage: 1, directClass: "moderate", titleTokenCount: 3, typoDistance: 1, retrievalScore: 0.65 }),
+            (i) => mkFv15({ queryTokenCount: 3, coverageConceptCount: 3, exactTitleMatch: true, queryCoverage: 1, titleCoverage: 1, bodyLexicalMatch: 0.6667, lexicalConceptCoverage: 1, directClass: "strong", titleTokenCount: 2 + (i % 3), retrievalScore: pick15([0.9999, 1.0001] as const) }),
+          ] : [
+            (i) => mkFv15({ relevanceKind: "related", relationshipStrength: pick15([0.5001, 0.5004, 0.5002, 0.8, 0.7999] as const), bodyLexicalMatch: 0.25, retrievalScore: 1, bodyPhraseCount: i % 3 }),
+            (i) => mkFv15({ relevanceKind: "related", relationshipStrength: pick15([0.5001, 0.5004] as const), bodyLexicalMatch: 0.25, retrievalScore: 1 }),
+            (i) => mkFv15({ bodyLexicalMatch: 0.5, directClass: "weak", retrievalScore: 1, bodyPhraseCount: i % 4 }),
+          ];
+        const fvs: FeatureVector[] = [];
+        for (const tpl of tpls) {
+          const count = 6 + Math.floor(rng15() * 20);
+          for (let i = 0; i < count && fvs.length < 80; i++) fvs.push(tpl(i));
+        }
+        return fvs;
+      };
+      const inputOf = (fv: FeatureVector): GroupEvidenceInput => ({
+        exactTitleMatch: fv.exactTitleMatch, exactTitleTokenMatch: fv.exactTitleTokenMatch,
+        typedSurfaceTitleMatch: fv.typedSurfaceTitleMatch, canonicalKeyTitle: fv.canonicalKeyTitle,
+        shortLiteralLeadMatch: fv.shortLiteralLeadMatch, dottedSpanComponentTitleMatch: fv.dottedSpanComponentTitleMatch,
+        exactTitleOrSummaryPhrase: fv.exactTitleOrSummaryPhrase, ordinaryEquivalenceBodyMatch: fv.ordinaryEquivalenceBodyMatch,
+        contextualTitlePrefix: fv.contextualTitlePrefix, standaloneRecallMatch: fv.standaloneRecallMatch,
+        topicalRecallMatch: fv.topicalRecallMatch, equivalentRecallMatch: fv.equivalentRecallMatch,
+        morphologyMatch: fv.morphologyMatch, coverageConceptCount: fv.coverageConceptCount,
+        occurrenceComputed: true, equivalentRecallBodyOccurrenceCount: fv.equivalentRecallBodyOccurrenceCount,
+        configuredFormCoverage: fv.configuredFormCoverage, queryTokenCount: fv.queryTokenCount,
+        topicalRecallTitleMatch: fv.topicalRecallTitleMatch, topicalPrimaryTitleMatch: fv.topicalPrimaryTitleMatch,
+        topicalRecallPhraseMatch: fv.topicalRecallPhraseMatch, equivalentRecallTitleMatch: fv.equivalentRecallTitleMatch,
+        equivalentRecallBodyMatch: fv.equivalentRecallBodyMatch,
+        queryCoverage: fv.queryCoverage, titleCoverage: fv.titleCoverage, titlePrefixQuality: fv.titlePrefixQuality,
+        bodyLexicalMatch: fv.bodyLexicalMatch, lexicalConceptCoverage: fv.lexicalConceptCoverage,
+        bodyPhraseCount: fv.bodyPhraseCount, directBodyOccurrenceCount: fv.directBodyOccurrenceCount ?? 0,
+        phraseAdjacency: fv.phraseAdjacency, typoDistance: fv.typoDistance,
+        versionMatch: ((fv.versionMatch as unknown) === true ? "weak" : fv.versionMatch || false) as never,
+        configuredConceptMatch: fv.configuredConceptMatch as never,
+        relevanceKind: fv.relevanceKind, relationshipStrength: fv.relationshipStrength,
+        titleTokenCount: fv.titleTokenCount, contextualPrefixQuality: fv.contextualPrefixQuality,
+        configuredFormBodyMatch: fv.configuredFormBodyMatch,
+        configuredConceptFieldEvidence: fv.configuredConceptFieldEvidence as never,
+        standaloneRecallScore: fv.standaloneRecallScore ?? 0, topicalRecallScore: fv.topicalRecallScore ?? 0,
+        equivalentRecallScore: fv.equivalentRecallScore ?? 0,
+        configuredPrefixRecallScore: fv.configuredPrefixRecallScore ?? 0,
+        configuredFormEvidence: fv.configuredFormEvidence ?? 0,
+        retrievalScore: fv.retrievalScore ?? 0,
+        // directClass deliberately ABSENT (mode B/N1)
+      });
+      // N1 unit: derived-weak doc must stamp fact25=1 (pre-fix: 0).
+      {
+        const fv = mkFv15({ bodyLexicalMatch: 0.5, directClass: "weak", retrievalScore: 1, bodyPhraseCount: 4 });
+        const inp = inputOf(fv);
+        const derived = classifyDirect(fv);
+        const out = new Int32Array(EVIDENCE_FACT_COUNT);
+        stampEvidenceFacts(inp, out, 0);
+        check("N1: derived-class weak doc stamps fact25=1 (predicates see stamped class)",
+          derived === "weak" && (out[F.WEAK_PACK_ELIGIBLE] as number) === 1,
+          `derived=${derived} fact25=${out[F.WEAK_PACK_ELIGIBLE]}`);
+      }
+      for (const mode of ["A", "B", "C"] as const) {
+        let violations = 0;
+        let firstViolation = "";
+        let trialsWithSkipped = 0;
+        let skippedTotal = 0;
+        let matchesTotal = 0;
+        const TRIALS = 1000;
+        for (let t = 0; t < TRIALS; t++) {
+          const fvs0 = gen15(t);
+          const fail = (what: string) => { violations++; if (!firstViolation) firstViolation = `trial=${t} ${what}`; };
+          let prodFvs: FeatureVector[];
+          let slotFvs: FeatureVector[]; // kernel slot order
+          let slotOrds: number[]; // ordinal per slot
+          let rows: number[][];
+          if (mode === "B") {
+            prodFvs = fvs0.map((fv) => ({ ...fv, directClass: classifyDirect(fv) }));
+            rows = fvs0.map((fv) => {
+              const out = new Int32Array(EVIDENCE_FACT_COUNT);
+              stampEvidenceFacts(inputOf(fv), out, 0);
+              return Array.from(out);
+            });
+            slotFvs = prodFvs; slotOrds = fvs0.map((_, i) => i);
+          } else if (mode === "C") {
+            prodFvs = fvs0;
+            const perm = fvs0.map((_, i) => i);
+            for (let i = perm.length - 1; i > 0; i--) { const j = Math.floor(rng15() * (i + 1)); const tmp = perm[i] as number; perm[i] = perm[j] as number; perm[j] = tmp; }
+            slotOrds = perm.slice();
+            slotFvs = perm.map((o) => fvs0[o] as FeatureVector);
+            rows = slotFvs.map((fv) => fvToFacts(fv));
+          } else {
+            prodFvs = fvs0; slotFvs = fvs0; slotOrds = fvs0.map((_, i) => i);
+            rows = fvs0.map((fv) => fvToFacts(fv));
+          }
+          const n = fvs0.length;
+          // (a) conformance: same facts => same production sig+score and converse.
+          const byFacts = new Map<string, string>();
+          const byProd = new Map<string, string>();
+          for (let i = 0; i < n; i++) {
+            const fv = prodFvs[i] as FeatureVector;
+            const row = mode === "B" ? (rows[i] as number[]) : fvToFacts(fv);
+            const fk = row.join(",");
+            const pk = `${constraintSignature(fv)}|${Number(scoreFeatures(fv).toFixed(6))}`;
+            const kk = kernelSigKey(row);
+            const prevF = byFacts.get(fk);
+            if (prevF !== undefined && prevF !== pk) fail("(a) same facts, different production sig/score");
+            byFacts.set(fk, pk);
+            const prevP = byProd.get(pk);
+            if (prevP !== undefined && prevP !== kk) fail("(a2) same production sig+score, different kernel sig");
+            byProd.set(pk, kk);
+          }
+          const anyRelated = fvs0.some((f) => f.relevanceKind === "related");
+          const strategy = (!anyRelated && t % 5 === 4 ? "none" : (t % 3 === 0 ? "hybrid" : "separate")) as "hybrid" | "separate" | "none";
+          const limit = pick15([3, 5, 10] as const);
+          const relatedLimit = pick15([0, 2, 3] as const);
+          const oracleOrder = rankCandidates(slotOrds.map((o) => hit15(prodFvs[o] as FeatureVector, o)))
+            .map((h) => Number(String((h.document as { id: string }).id).slice(1)));
+          const oracleRequired: number[] = [];
+          {
+            let prim = 0, rel2 = 0;
+            for (const ord of oracleOrder) {
+              const related = fvs0[ord]?.relevanceKind === "related";
+              const eligP = strategy === "hybrid" || !related;
+              let req = false;
+              if (eligP && prim < limit) { prim++; req = true; }
+              if (related && rel2 < relatedLimit) { rel2++; req = true; }
+              if (req) oracleRequired.push(ord);
+            }
+          }
+          const tab = buildQueryGroups(factsFor(rows), Int32Array.from(slotOrds), n);
+          const repHit = new Map<number, ReturnType<typeof hit15>>();
+          for (const b of buildSignatureBuckets(tab)) {
+            const repOrd = b.membersEncounter[0] as number;
+            repHit.set(b.sigId, hit15(prodFvs[repOrd] as FeatureVector, repOrd));
+          }
+          const cmpSigs = (a: number, b: number) =>
+            compareConstraint(repHit.get(a) as never, repHit.get(b) as never).order;
+          const proof = computeRetainProof(tab, { limit, relatedLimit, strategy });
+          if (!proof.sound) fail(`(b) proof unsound: ${proof.failReason}`);
+          else {
+            const retained = new Set<number>();
+            for (const sr of proof.perSignature) for (const o of sr.retainedOrdinals) retained.add(o);
+            for (const o of oracleRequired) if (!retained.has(o)) fail(`(b) required ordinal ${o} not retained`);
+            if (proof.skippedTotal > 0) trialsWithSkipped++;
+            skippedTotal += proof.skippedTotal;
+            matchesTotal += proof.totalMatches;
+          }
+          const uni = rankGrouped(tab, cmpSigs, { limit, relatedLimit, strategy });
+          if (uni.mode !== "uniform") fail(`(c) facade not uniform: ${uni.mode}`);
+          else if (uni.requiredOrdinals.join() !== oracleRequired.join()) fail('(c) uniform rows differ');
+          const cert = rankGrouped(tab, cmpSigs, { limit, relatedLimit, strategy, depthMode: "certified", allowCertifiedDepth: true });
+          if (cert.mode !== "certified") fail(`(d) certified not certified: ${cert.mode}`);
+          else if (cert.certified.rows.map((r) => r.ordinal).join() !== oracleRequired.join()) fail(`(d) certified rows differ: kern=${cert.certified.rows.map((r) => r.ordinal).join()} prod=${oracleRequired.join()}`);
+        }
+        check(`mode ${mode} differential: ${TRIALS} trials, 0 violations (N1/N2/N3 gate evidence)`,
+          violations === 0, `violations=${violations} first=${firstViolation}`);
+        check(`mode ${mode} non-vacuous: skipped>0 trials asserted`,
+          trialsWithSkipped >= 200 && skippedTotal > 0,
+          `trialsWithSkipped=${trialsWithSkipped}/${TRIALS} skipped=${skippedTotal}/${matchesTotal}`);
+      }
     }
     // (12) Session fail-closed + AbortSignal (review §5b/5c).
     {

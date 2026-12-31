@@ -17,13 +17,14 @@
  * producer instead).
  *
  * P1 retain-proof gate: `retainProofEnabled` defaults to
- * RETAIN_PROOF_DEFAULT_ENABLED. It was false while the order model was
- * falsified by independent review; flipped TRUE after the ≥1000-trial
- * non-vacuous production differential (selftest block 11: 1000 trials,
- * 0 violations, 797/1000 trials with skipped>0, 12470/46334 skipped)
- * passed against the real production ranker. An unsound proof still
- * fails the whole run closed (GroupSession throws; groupSearchOverFacts
- * returns fail-closed) — the proof is never advisory.
+ * RETAIN_PROOF_DEFAULT_ENABLED. History: false while the order model was
+ * falsified; flipped TRUE after block 11 (mode-A style, 1000 trials,
+ * 0 violations); flipped back OFF by the d3e0ba8 re-review (P1 NO-GO as
+ * shipped: N1 derived-class predicate bug, N2 encounter-order dependence,
+ * N3 heap-vs-scan facade divergence). Re-enable only after reviewer-style
+ * mode A/B/C trials (≥1000 each, 0 violations, non-vacuity asserted)
+ * pass — see report §15. An unsound proof still fails the run closed
+ * (GroupSession throws; groupSearchOverFacts returns fail-closed).
  */
 import type { RetainStrategy } from "./groupPruning.js";
 
