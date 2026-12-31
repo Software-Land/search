@@ -23,7 +23,7 @@
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import {
@@ -146,7 +146,8 @@ async function main() {
 
   phase = "compile-authored";
   const tAuthored = performance.now();
-  const relationshipMap = buildRelationshipMap(size);
+  let relationshipMap = buildRelationshipMap(size);
+  const relationshipMapEntryCount = Object.keys(relationshipMap).length;
   let authored = compileAuthoredRelevance({
     configuredConcepts: CONFIGURED_CONCEPTS,
     relationshipMap,
@@ -168,7 +169,7 @@ async function main() {
   log(`artifact ${artifactBytes} bytes (${(artifactBytes / size).toFixed(1)}/doc) compile ${artifactCompileMs.toFixed(0)} ms`);
 
   phase = "create-engine-and-index";
-  const engine = SearchEngine.create({
+  let engine = SearchEngine.create({
     schema: SCHEMA,
     plugins,
     lexicalIndex,
@@ -327,6 +328,39 @@ async function main() {
     await worker.terminate().catch(() => {});
   }
 
+  // Cross-mode identity on public results (id/order/score/class/rel-source).
+  // Computed before the probe so the interim report below is complete.
+  phase = "identity";
+  const identity = {};
+  for (const q of queries) {
+    const keys = {};
+    for (const [mode, data] of Object.entries(modesOut)) {
+      const key = data.queries[q.id]?.result?.key;
+      keys[mode] = key ? hashKey(key) : null;
+      if (mode === "sync") keys._syncKey = key;
+    }
+    const uniq = new Set(Object.values(keys).filter((v) => v && !String(v).startsWith("{")));
+    const hashes = new Set(Object.entries(keys).filter(([k]) => !k.startsWith("_")).map(([, v]) => v));
+    identity[q.id] = { matchAllModes: hashes.size === 1, keyHashes: keys, distinctHashes: [...uniq] };
+  }
+
+  // Persist primary measurements BEFORE the best-effort probe: a fatal
+  // probe failure (heap abort, SIGKILL) then leaves a complete interim
+  // report on disk instead of discarding finished measurements. The
+  // final write below rewrites it with probe + retained-snapshot data.
+  // Drop the primary engine/authored/artifact first (probe needs only
+  // documents + relationshipMap + relationships) so the interim write
+  // itself has heap headroom even near the limit.
+  const probeRelationships = authored.documentRelationships ?? null;
+  engine = null;
+  authored = null;
+  lexicalIndex = null;
+  try {
+    await writeReport({ pending: true, note: "interim report written before no-artifact probe; rewritten on completion" });
+  } catch (interimErr) {
+    log(`interim report failed (final write will retry): ${interimErr?.message || interimErr}`);
+  }
+
   // Secondary probe: compile-at-index (no supplied artifact) build time.
   phase = "no-artifact-probe";
   let noArtifactProbe = null;
@@ -340,7 +374,7 @@ async function main() {
       probeEngine = SearchEngine.create({
         schema: SCHEMA,
         plugins,
-        documentRelationships: authored.documentRelationships ?? null,
+        documentRelationships: probeRelationships,
         retriever: "indexed",
       });
       const t0 = performance.now();
@@ -357,27 +391,15 @@ async function main() {
 
   phase = "retained-snapshot";
   documents.length = 0;
-  lexicalIndex = null; // engine retains compact state, not the envelope
+  relationshipMap = null;
   probeEngine = null;
-  authored = null;
   snap("retained-after-drop-post-gc", { gc: true });
 
-  // Cross-mode identity on public results (id/order/score/class/rel-source).
-  const identity = {};
-  for (const q of queries) {
-    const keys = {};
-    for (const [mode, data] of Object.entries(modesOut)) {
-      const key = data.queries[q.id]?.result?.key;
-      keys[mode] = key ? hashKey(key) : null;
-      if (mode === "sync") keys._syncKey = key;
-    }
-    const uniq = new Set(Object.values(keys).filter((v) => v && !String(v).startsWith("{")));
-    const hashes = new Set(Object.entries(keys).filter(([k]) => !k.startsWith("_")).map(([, v]) => v));
-    identity[q.id] = { matchAllModes: hashes.size === 1, keyHashes: keys, distinctHashes: [...uniq] };
-  }
-
-  phase = "write-report";
-  const report = {
+  // writeReport is a hoisted function declaration (defined below); the
+  // interim call above already persisted modes/identity/build data.
+  async function writeReport(noArtifactProbe) {
+    phase = "write-report";
+    const report = {
     harness: "scripts/perf/run-size v1",
     size,
     seed,
@@ -414,7 +436,7 @@ async function main() {
     },
     build: {
       authoredCompileMs: Number(authoredCompileMs.toFixed(1)),
-      relationshipMapEntries: Object.keys(relationshipMap).length,
+      relationshipMapEntries: relationshipMapEntryCount,
       artifactCompileMs: Number(artifactCompileMs.toFixed(1)),
       artifactBytes,
       artifactBytesPerDoc: Number((artifactBytes / size).toFixed(1)),
@@ -426,8 +448,12 @@ async function main() {
     peakRssMbDuringQueries: Number(peakRssMb.toFixed(1)),
     modes: modesOut,
     identity,
-  };
-  writeFileSync(outPath, JSON.stringify(report, null, 2));
+    };
+    const tmpPath = `${outPath}.tmp-${process.pid}`;
+    writeFileSync(tmpPath, JSON.stringify(report, null, 2));
+    renameSync(tmpPath, outPath);
+  }
+  writeReport(noArtifactProbe);
   log(`wrote ${outPath}`);
 }
 
