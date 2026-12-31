@@ -12,6 +12,13 @@
  * deliberately not part of this layout: they stay in their existing
  * separate stores (`CompactDocumentStore` / vocab tables). This module only
  * carves fixed-width numeric columns.
+ *
+ * `computePackedStoreLayout` / `carvePackedStore` are the single carving
+ * entry point for corpus-static layouts: they own alignment, validation
+ * (duplicate/unknown sections, bad kinds/counts), and the allocation cap.
+ * Duplicate carvers elsewhere lack those checks; at wiring time they
+ * should delegate here (or replicate the validation) rather than carving
+ * unchecked buffers — see the packed-store report §3.1.
  */
 
 export const PACKED_STORE_ALIGNMENT = 8 as const;
@@ -52,8 +59,43 @@ export class PackedStoreValidationError extends TypeError {
   }
 }
 
-/** §5.1 fact-tuple width: one evidence tuple per feature set. */
-export const PACKED_FEATURE_FACTS_PER_SET = 18 as const;
+/**
+ * Fact-tuple width: one evidence tuple per feature set.
+ *
+ * Reconciled with Group Search PR #4 §13 (2026-12-31): the tuple evolved
+ * 18 (§5.1 v1) → 24 (v2: facts 18–23 score-only recall/configured/retrieval
+ * scores) → **27 fx10000** (facts 24–26 order-only: equivalent-recall
+ * occurrence count and the weak-pack / equivalent-body-only gate outcomes;
+ * included in feature equality, excluded from the signature key). All
+ * coverage/score/strength float facts are scaled ×10000 (the production
+ * 4dp grid). This constant must equal the groups kernel's
+ * `EVIDENCE_FACT_COUNT` at wiring; `PACKED_FEATURE_FACTS_PER_SET_V1` is the
+ * historical §5.1 width, retained only so stale 18-stride callers can be
+ * detected (see test/packed-store).
+ *
+ * Ranges within the i32 column (verified against PR #4 `types.ts`/`F` and
+ * production `features.ts`): fx10000 unit fractions (coverages,
+ * relationship/contextual strength, configured-form evidence) are
+ * 0..10000; fx10000 score facts (standalone/topical/equivalent recall,
+ * retrieval score) scale unbounded-above scores, so only the i32 bound
+ * applies; counts (body phrase, direct/equivalent occurrence, title token
+ * count) are token-stream counts, in practice far below 2^31, with −1 the
+ * documented uncomputed sentinel for direct occurrence in ineligible
+ * classes. Every fact must fit signed i32 — i32 has ~214,748× headroom
+ * over a unit fx10000 value — enforced by
+ * `buildCorpusStaticPackedStoreFromGroups` at fill time and available to
+ * direct-view writers via `validatePackedFeatureFact` (bare
+ * `Int32Array` assignment wraps silently and must not be trusted with
+ * producer values).
+ */
+export const PACKED_FEATURE_FACTS_PER_SET = 27 as const;
+/** Historical §5.1 v1 fact-tuple width. Not used by any layout in this module. */
+export const PACKED_FEATURE_FACTS_PER_SET_V1 = 18 as const;
+/** Inclusive signed-32 bounds for every packed feature fact. */
+export const PACKED_FEATURE_FACT_MIN = -2147483648 as const;
+export const PACKED_FEATURE_FACT_MAX = 2147483647 as const;
+/** Inclusive maximum of an fx10000 unit-fraction fact (1.0 × 10000). */
+export const PACKED_FX10000_UNIT_MAX = 10000 as const;
 /** §5.1 signature-key width: one 128-bit key per signature. */
 export const PACKED_SIGNATURE_KEY_WORDS = 4 as const;
 
@@ -116,6 +158,16 @@ function requireI32(value: unknown, label: string): number {
     throw new PackedStoreValidationError(`${label} must be a signed 32-bit integer, got ${String(value)}`);
   }
   return value | 0;
+}
+
+/**
+ * Validate one producer fact before writing it into a carved `featureFacts`
+ * view (direct `Int32Array` assignment would silently wrap). Returns the
+ * fact unchanged. `buildCorpusStaticPackedStoreFromGroups` applies this to
+ * every filled fact; kernel/producer writers at wiring time should too.
+ */
+export function validatePackedFeatureFact(value: unknown, label = "featureFact"): number {
+  return requireI32(value, label);
 }
 
 /**
@@ -352,6 +404,15 @@ export interface CorpusStaticGroupInput {
 export interface BuildCorpusStaticFromGroupsInput {
   documentCount: number;
   groups: readonly CorpusStaticGroupInput[];
+  /**
+   * Expected feature-set count. When supplied it is authoritative: with
+   * `featureFacts` its length must be exactly `featureSetCount ×
+   * PACKED_FEATURE_FACTS_PER_SET` (this is what catches a stale-stride
+   * caller whose byte length happens to be a multiple of both strides);
+   * without facts it sizes trailing zero-filled sets. Must exceed every
+   * referenced feature-set id.
+   */
+  featureSetCount?: number;
   featureFacts?: ArrayLike<number>;
   featureScoreQ6?: ArrayLike<number>;
   signatureKeys?: ArrayLike<number>;
@@ -456,13 +517,28 @@ export function buildCorpusStaticPackedStoreFromGroups(
   });
 
   let featureSetCount = maxFeatureSet + 1;
+  if (input.featureSetCount !== undefined) {
+    const expected = requireCount(input.featureSetCount, "featureSetCount");
+    if (expected <= maxFeatureSet) {
+      throw new PackedStoreValidationError(
+        `featureSetCount ${expected} does not cover referenced feature-set id ${maxFeatureSet}`
+      );
+    }
+    featureSetCount = expected;
+  }
   if (input.featureFacts !== undefined) {
     if (typeof input.featureFacts.length !== "number" || input.featureFacts.length % PACKED_FEATURE_FACTS_PER_SET !== 0) {
       throw new PackedStoreValidationError(
         `featureFacts length must be a multiple of ${PACKED_FEATURE_FACTS_PER_SET}`
       );
     }
-    featureSetCount = input.featureFacts.length / PACKED_FEATURE_FACTS_PER_SET;
+    const factsSets = input.featureFacts.length / PACKED_FEATURE_FACTS_PER_SET;
+    if (input.featureSetCount !== undefined && factsSets !== featureSetCount) {
+      throw new PackedStoreValidationError(
+        `featureFacts covers ${factsSets} feature sets of ${PACKED_FEATURE_FACTS_PER_SET} facts but featureSetCount is ${featureSetCount} (stale-stride facts?)`
+      );
+    }
+    featureSetCount = factsSets;
     if (featureSetCount <= maxFeatureSet) {
       throw new PackedStoreValidationError(
         `featureFacts covers ${featureSetCount} feature sets but a group references id ${maxFeatureSet}`

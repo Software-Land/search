@@ -9,6 +9,11 @@ import {
   GROUP_ENCODING_BITMAP,
   GROUP_ENCODING_RANGE,
   GROUP_ENCODING_SLICE,
+  PACKED_FEATURE_FACTS_PER_SET,
+  PACKED_FEATURE_FACTS_PER_SET_V1,
+  PACKED_FEATURE_FACT_MAX,
+  PACKED_FEATURE_FACT_MIN,
+  PACKED_FX10000_UNIT_MAX,
   PackedStoreOverflowError,
   PackedStoreValidationError,
   buildCorpusStaticPackedStore,
@@ -16,6 +21,7 @@ import {
   carvePackedStore,
   computePackedStoreLayout,
   corpusStaticSections,
+  validatePackedFeatureFact,
 } from "../../dist/indexing/packedStore.js";
 
 describe("packed store carving", () => {
@@ -51,7 +57,7 @@ describe("packed store carving", () => {
     }
     expect(store.stampByOrdinal.length).toBe(10);
     expect(store.slotByOrdinal.length).toBe(10);
-    expect(store.featureFacts.length).toBe(2 * 18);
+    expect(store.featureFacts.length).toBe(2 * 27);
     expect(store.signatureKeys.length).toBe(2 * 4);
     expect(corpusStaticSections({
       documentCount: 10, groupCount: 3, memberCount: 5, bitmapWordCount: 2, featureSetCount: 2, signatureCount: 2,
@@ -107,7 +113,7 @@ describe("corpus-static groups fill", () => {
         { featureSetId: 1, signatureId: 1, encoding: GROUP_ENCODING_BITMAP, length: 2, bitmapWords: [0b101, 0x80000000] },
         { featureSetId: 0, signatureId: 1, encoding: GROUP_ENCODING_SLICE, members: [7] },
       ],
-      featureFacts: new Int32Array(2 * 18).fill(7),
+      featureFacts: new Int32Array(2 * 27).fill(7),
       featureScoreQ6: [125, -3],
       signatureKeys: [1, 2, 3, 4, 5, 6, 7, 8],
     });
@@ -139,7 +145,7 @@ describe("corpus-static groups fill", () => {
     });
     expect(store.featureSetCount).toBe(4);
     expect(store.signatureCount).toBe(3);
-    expect(store.featureFacts.length).toBe(4 * 18);
+    expect(store.featureFacts.length).toBe(4 * 27);
     expect(store.signatureKeys.length).toBe(3 * 4);
   });
 
@@ -179,6 +185,84 @@ describe("corpus-static groups fill", () => {
     expect(() => buildCorpusStaticPackedStoreFromGroups({ documentCount: -1, groups: [] })).toThrow(PackedStoreValidationError);
     expect(() =>
       buildCorpusStaticPackedStoreFromGroups({ documentCount: n, groups: [slice([1])], maxBytes: 8 })
+    ).toThrow(PackedStoreOverflowError);
+  });
+});
+
+describe("feature-fact width reconciliation (PR #4 27-fact fx10000)", () => {
+  const slice = (members) => ({ featureSetId: 0, signatureId: 0, encoding: GROUP_ENCODING_SLICE, members });
+
+  test("width tracks the evolved 27-fact tuple; v1 18 retained only as legacy marker", () => {
+    expect(PACKED_FEATURE_FACTS_PER_SET).toBe(27);
+    expect(PACKED_FEATURE_FACTS_PER_SET_V1).toBe(18);
+    expect(PACKED_FX10000_UNIT_MAX).toBe(10000);
+    expect(PACKED_FEATURE_FACT_MIN).toBe(-2147483648);
+    expect(PACKED_FEATURE_FACT_MAX).toBe(2147483647);
+    const sections = corpusStaticSections({
+      documentCount: 0, groupCount: 0, memberCount: 0, bitmapWordCount: 0, featureSetCount: 3, signatureCount: 0,
+    });
+    expect(sections.find((s) => s.name === "featureFacts").count).toBe(3 * 27);
+  });
+
+  test("stale 18-stride facts are caught at integration", () => {
+    // One historical v1 tuple (18 facts) is not a multiple of the 27 stride.
+    expect(() =>
+      buildCorpusStaticPackedStoreFromGroups({
+        documentCount: 5, groups: [slice([1])], featureFacts: new Array(18).fill(0),
+      })
+    ).toThrow(PackedStoreValidationError);
+    // 54 facts is ambiguous (3×18 = 2×27): without an expected count it
+    // derives 2 sets, but an explicit featureSetCount exposes the mismatch.
+    const ambiguous = new Array(54).fill(0);
+    const derived = buildCorpusStaticPackedStoreFromGroups({
+      documentCount: 5, groups: [slice([1])], featureFacts: ambiguous,
+    });
+    expect(derived.featureSetCount).toBe(2);
+    expect(() =>
+      buildCorpusStaticPackedStoreFromGroups({
+        documentCount: 5, groups: [slice([1])], featureFacts: ambiguous, featureSetCount: 3,
+      })
+    ).toThrow(PackedStoreValidationError);
+    // Correct 27-stride pairing succeeds.
+    const ok = buildCorpusStaticPackedStoreFromGroups({
+      documentCount: 5, groups: [slice([1])], featureFacts: new Array(81).fill(10000), featureSetCount: 3,
+    });
+    expect(ok.featureSetCount).toBe(3);
+    expect(ok.featureFacts.length).toBe(81);
+  });
+
+  test("fx10000 and count facts fit i32 with headroom; overflow fails loud (no wrap)", () => {
+    expect(validatePackedFeatureFact(0)).toBe(0);
+    expect(validatePackedFeatureFact(10000, "coverage")).toBe(10000);
+    expect(validatePackedFeatureFact(PACKED_FEATURE_FACT_MAX)).toBe(2147483647);
+    expect(validatePackedFeatureFact(PACKED_FEATURE_FACT_MIN)).toBe(-2147483648);
+    expect(validatePackedFeatureFact(-1, "directBodyOccurrenceCount")).toBe(-1);
+    expect(() => validatePackedFeatureFact(2147483648)).toThrow(PackedStoreValidationError);
+    expect(() => validatePackedFeatureFact(-2147483649)).toThrow(PackedStoreValidationError);
+    expect(() => validatePackedFeatureFact(1.5)).toThrow(PackedStoreValidationError);
+    const overflowFacts = new Array(27).fill(0);
+    overflowFacts[23] = 2147483648; // retrievalScore fx10000 overflow
+    expect(() =>
+      buildCorpusStaticPackedStoreFromGroups({
+        documentCount: 5, groups: [slice([1])], featureFacts: overflowFacts,
+      })
+    ).toThrow(PackedStoreValidationError);
+  });
+
+  test("oversized feature-set counts overflow at layout time, before allocation", () => {
+    // 40M sets × 27 facts × 4 B = 4.32 GB of facts alone — over the 1 GiB cap.
+    expect(() =>
+      computePackedStoreLayout(
+        corpusStaticSections({
+          documentCount: 0, groupCount: 0, memberCount: 0, bitmapWordCount: 0,
+          featureSetCount: 40000000, signatureCount: 0,
+        })
+      )
+    ).toThrow(PackedStoreOverflowError);
+    expect(() =>
+      buildCorpusStaticPackedStoreFromGroups({
+        documentCount: 5, groups: [slice([1])], featureSetCount: 40000000,
+      })
     ).toThrow(PackedStoreOverflowError);
   });
 });
