@@ -421,15 +421,32 @@ function attachSearchEquivalenceRecall(
  * Content-keyed tokenize memo: keys are immutable strings, so reuse is
  * sound forever; the set of keys is recomputed from live plugin structures
  * on every call so in-place plugin mutation is never stale.
+ *
+ * Bounded eviction (not clear-all): a clear-all at 8192 entries made any
+ * plugin with >8k synonym keys re-tokenize its entire key set on every
+ * query (measured 122-159 ms vs 18 ms baseline at 50k keys). Hits are
+ * plain gets; only inserts past the cap evict, and then only the oldest
+ * half of entries (Map iteration order = insertion order), so a 50k-key
+ * plugin's working set stays resident across queries and behavior past
+ * the cap degrades to plain re-tokenization, never worse than uncached.
  */
+const TOKENIZE_MEMO_MAX_ENTRIES = 65536;
 const explicitIntentTokenizeMemo = new Map<string, string[]>();
 
 function tokenizeMemoized(text: string): string[] {
   const hit = explicitIntentTokenizeMemo.get(text);
   if (hit) return hit;
-  if (explicitIntentTokenizeMemo.size >= 8192) explicitIntentTokenizeMemo.clear();
   const tokens = tokenize(text);
   explicitIntentTokenizeMemo.set(text, tokens);
+  if (explicitIntentTokenizeMemo.size >= TOKENIZE_MEMO_MAX_ENTRIES) {
+    const evictCount = TOKENIZE_MEMO_MAX_ENTRIES >> 1;
+    const it = explicitIntentTokenizeMemo.keys();
+    for (let i = 0; i < evictCount; i++) {
+      const oldest = it.next().value;
+      if (oldest === undefined) break;
+      explicitIntentTokenizeMemo.delete(oldest);
+    }
+  }
   return tokens;
 }
 

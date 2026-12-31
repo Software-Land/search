@@ -9,6 +9,7 @@ import { analyzeQuery } from "../../dist/query/analyze.js";
 import { morphology, SearchEngine } from "../../dist/index.js";
 import { synonyms } from "../../dist/query/synonyms.js";
 import { compileConfiguredConceptPlugin } from "../../dist/relationships/configuredConcepts.js";
+import { resolveIndexVocabScopes, VocabLookup } from "../../dist/query/vocabLookup.js";
 
 describe("plugin mutation between queries (no stale scopes)", () => {
   test("direct analyzeQuery: lexicon Set add, remove, and same-size swap all take effect", () => {
@@ -167,4 +168,131 @@ describe("plugin mutation between queries (no stale scopes)", () => {
     engine._index.titleTokenSet.add("wizard");
     expect(engine._prepareQuery("wizrd").tokens[0].normalized).toBe("wizard");
   });
+
+  test("plugin fingerprint collision pair (qorzyq/jppzye) swap invalidates scopes", () => {
+    // qorzyq and jppzye collide under 32-bit FNV-1a (the pre-fix
+    // fingerprint); the 128-bit strong fingerprint must separate them,
+    // so swapping one for the other is detected.
+    const backing = new Set(["qorzyq"]);
+    const plugin = { name: "mutable-dict", lexicon: () => backing };
+    const morph = morphology();
+    const run = () => analyzeQuery("aorzyq", { plugins: [morph, plugin], lexicon: [] });
+
+    expect(run().tokens[0].normalized).toBe("qorzyq");
+    backing.delete("qorzyq");
+    backing.add("jppzye");
+    // jppzye is distance 4 from aorzyq: no candidate within 2 remains.
+    expect(run().tokens[0].normalized).toBe("aorzyq");
+  });
+
+  test("direct lexicon Set above the small-hash limit still fingerprint-detects swaps", () => {
+    const lexicon = new Set();
+    for (let i = 0; i < 6000; i++) lexicon.add(`wordnum${i}zz`);
+    lexicon.add("wizard");
+    const morph = morphology();
+    const run = () => analyzeQuery("wizrd", { plugins: [morph], lexicon });
+
+    expect(run().tokens[0].normalized).toBe("wizard");
+    lexicon.delete("wizard");
+    lexicon.add("wizzrd");
+    expect(run().tokens[0].normalized).toBe("wizzrd");
+  });
+
+  test("engine large index sets are snapshots: replace-don't-mutate contract", () => {
+    const morph = morphology();
+    const title = new Set();
+    for (let i = 0; i < 5000; i++) title.add(`titleword${i}zz`);
+    title.add("plain");
+    const index = { titleTokenSet: title, surfaceVocabulary: new Set(title) };
+    const before = resolveIndexVocabScopes(index, [morph]);
+    expect(before.lex.has("wizard")).toBe(false);
+
+    // Same-size in-place swap of a >4096-word engine set: snapshot
+    // semantics — no effect until the set is replaced or generation bumped.
+    title.delete("plain");
+    title.add("wizard");
+    index.surfaceVocabulary.delete("plain");
+    index.surfaceVocabulary.add("wizard");
+    const afterSwap = resolveIndexVocabScopes(index, [morph]);
+    expect(afterSwap).toBe(before);
+    expect(afterSwap.lex.has("wizard")).toBe(false);
+
+    // Replacement (the documented invalidation path) rebuilds.
+    index.titleTokenSet = new Set(title);
+    index.surfaceVocabulary = new Set(title);
+    const afterReplace = resolveIndexVocabScopes(index, [morph]);
+    expect(afterReplace).not.toBe(before);
+    expect(afterReplace.lex.has("wizard")).toBe(true);
+
+    // Generation bump also forces a rebuild from mutated-in-place sets.
+    index.titleTokenSet.delete("wizard");
+    index.titleTokenSet.add("warlock");
+    index.surfaceVocabulary = index.titleTokenSet;
+    index.vocabGeneration = 1;
+    const afterGeneration = resolveIndexVocabScopes(index, [morph]);
+    expect(afterGeneration).not.toBe(afterReplace);
+    expect(afterGeneration.lex.has("warlock")).toBe(true);
+  });
+
+  test("identical-content scopes share one lookup object (tiny plugin aliasing)", () => {
+    const morph = morphology();
+    const title = new Set(["alpha", "beta", "gamma", "wizard"]);
+    const index = { titleTokenSet: title, surfaceVocabulary: new Set(title) };
+    // Plugin words already present in the title vocabulary: every scope
+    // has identical contents and must intern to a single lookup (one set
+    // of segment indexes, not five).
+    const plugin = {
+      name: "tiny",
+      lexicon: () => ["wizard"],
+      lemmaTableKeys: () => ["wizard"],
+    };
+    const scopes = resolveIndexVocabScopes(index, [morph, plugin]);
+    expect(scopes.spelling).toBe(scopes.lex);
+    expect(scopes.typo).toBe(scopes.lex);
+    expect(scopes.prefix).toBe(scopes.lex);
+    expect(scopes.surface).toBe(scopes.lex);
+  });
+
+  test("segment-index word cap falls back to exact scans with identical results", () => {
+    const words = ["wizard", "wizzrd", "banana", "searching", "systems"];
+    const original = VocabLookup.segmentIndexWordCap;
+    try {
+      VocabLookup.segmentIndexWordCap = 3;
+      const capped = new VocabLookup(words);
+      expect(capped.bestEditWithin2("wizrd")).toEqual({ form: "wizard", distance: 1 });
+      expect(capped.bestEditWithin2("bananana")).toEqual({ form: "banana", distance: 2 });
+      expect(capped.hasNearSingleWord("wizxrd")).toBe(true);
+      expect(capped.hasNearSingleWord("zzzzzz")).toBe(false);
+    } finally {
+      VocabLookup.segmentIndexWordCap = original;
+    }
+    const uncapped = new VocabLookup(words);
+    expect(uncapped.bestEditWithin2("wizrd")).toEqual({ form: "wizard", distance: 1 });
+  });
+
+  test("50k synonym keys: tokenize memo stays resident (no clear-all cliff)", () => {
+    const lookup = new Map();
+    for (let i = 0; i < 50000; i++) lookup.set(`synkey${i}word`, [`target${i}`]);
+    const syn = synonyms({});
+    syn.lookup = lookup;
+    const morph = morphology();
+    const run = () => analyzeQuery("synkey49999word", { plugins: [morph, syn], lexicon: [] });
+
+    const warm = run();
+    // Explicit authored source stays protected at 50k keys.
+    expect(warm.tokens[0].sources).not.toContain("typo-correction");
+
+    const times = [];
+    for (let r = 0; r < 5; r++) {
+      const t0 = performance.now();
+      run();
+      times.push(performance.now() - t0);
+    }
+    times.sort((a, b) => a - b);
+    const median = times[times.length >> 1];
+    // Pre-fix clear-all measured 122-159 ms warm at 50k keys on the
+    // review machine (baseline ~18 ms). Bounded eviction keeps the
+    // working set resident; bound leaves generous machine headroom.
+    expect(median).toBeLessThan(100);
+  }, 30000);
 });

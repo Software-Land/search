@@ -5,10 +5,37 @@
  * prefix/typo scans in `analyze.ts` / `SearchEngine.ts` with sorted term
  * arrays + binary search, plus a 3-disjoint-segment index for bounded
  * (<= 2 edit) candidate generation. One `VocabLookup` is built per distinct
- * vocabulary scope and reused across queries; scopes are invalidated by
- * source-collection identity + size and by a content hash of plugin
- * `lexicon()` / `lemmaTableKeys()` contributions, so a mutable custom
- * plugin cannot leave stale results behind.
+ * vocabulary scope and reused across queries. Scopes whose contents are
+ * identical share a single `VocabLookup` (and its lazily built segment
+ * indexes); scopes are invalidated as follows, so mutation cannot leave
+ * stale results behind:
+ *
+ * - Plugin `lexicon()` / `lemmaTableKeys()` contributions are
+ *   content-fingerprinted per query with a 128-bit commutative hash
+ *   (see `strongWordHash`), at any plugin size.
+ * - Direct `analyzeQuery` caller collections (Set/Map/Array) are likewise
+ *   content-fingerprinted at any size: correctness first for caller-owned
+ *   collections. Hashing a 500k-term caller lexicon costs ~30 ms per call
+ *   (measured); the direct API is not the hot engine path.
+ * - Engine-internal index sets (`titleTokenSet` / `surfaceVocabulary`)
+ *   are build-time snapshots owned by the index: replaced wholesale on
+ *   re-index, never mutated in place by the engine. Small sets (<= 4096)
+ *   are content-hashed per query as well; large sets validate by set
+ *   identity + size + generation tag, i.e. replace-don't-mutate — an
+ *   in-place same-size swap of a large index set after `index()` is not
+ *   detected; replace the set or bump `vocabGeneration`/`generation`.
+ *
+ * Memory budget (retained per distinct-content scope, strings shared with
+ * the source collections): sorted words + length buckets ~16 bytes/word;
+ * the <= 2-edit segment index ~300 bytes/word measured at 500k words
+ * (149 MB), built lazily on first typo generation; the <= 3-edit repair
+ * index ~350 bytes/word (174 MB at 500k), built only when unknown-token
+ * repair is actually invoked. Scopes with identical contents share one
+ * lookup, so a profile with N distinct scope contents retains at most N
+ * segment indexes. Vocabularies above `VocabLookup.segmentIndexWordCap`
+ * (1,000,000 words) skip segment indexes entirely and fall back to exact
+ * length-band scans, bounding retained segment memory regardless of
+ * vocabulary size.
  *
  * Distinct scopes preserved from the pre-index implementation:
  * - `lex`       title/prefix base words union plugin `lexicon()` (all lengths)
@@ -46,7 +73,13 @@ function isPlausibleCompletionToken(word: unknown): boolean {
   return typeof word === "string" && /^[a-z]+$/.test(word);
 }
 
-/** 32-bit FNV-1a over the `len` code units of `text` starting at `start`. */
+/**
+ * 32-bit FNV-1a over the `len` code units of `text` starting at `start`.
+ * Used ONLY for segment-index bucket keys, where collisions are harmless:
+ * every generated candidate is verified with bounded exact Levenshtein.
+ * Never use it for invalidation fingerprints (32-bit birthday collisions
+ * are findable in ~260k tries — e.g. "qorzyq"/"jppzye" collide).
+ */
 function hashSubstring(text: string, start: number, len: number): number {
   let h = 0x811c9dc5;
   for (let i = start; i < start + len; i++) {
@@ -57,9 +90,52 @@ function hashSubstring(text: string, start: number, len: number): number {
   return h >>> 0;
 }
 
-function wordFingerprint(word: unknown): number {
-  const s = typeof word === "string" ? word : `${typeof word}:${String(word)}`;
-  return hashSubstring(s, 0, s.length);
+/**
+ * Strong 128-bit content hash of one word (cyrb128 algorithm): four
+ * independent 32-bit lanes with full avalanche finalization. Used for all
+ * invalidation fingerprints (plugin contributions and caller/index
+ * collection contents). Birthday collision work factor is ~2^64 — the
+ * demonstrated 32-bit FNV collision pair separates, and finding a swap
+ * that preserves a 128-bit commutative fingerprint is infeasible.
+ * Measured ~29 ms per 500k short words in node (faster than the FNV-1a
+ * it replaces); per-word SHA-256 measured ~868 ms at the same size and
+ * was rejected for the per-query plugin path.
+ */
+function strongWordHash(word: unknown): [number, number, number, number] {
+  const str = typeof word === "string" ? word : `${typeof word}:${String(word)}`;
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  let h3 = 0x9e3779b9;
+  let h4 = 0x85ebca6b;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h3 = Math.imul(h3 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+    h1 = Math.imul(h1 ^ ch, 668265263);
+    h4 = Math.imul(h4 ^ ch, 974634211);
+    h4 ^= h3 >> 2;
+    h3 ^= h4;
+    h1 ^= h2 >> 2;
+    h2 ^= h1;
+    h1 ^= h4 >> 2;
+    h4 ^= h1;
+    h2 ^= h3 >> 2;
+    h3 ^= h2;
+  }
+  const len = str.length;
+  h1 ^= len;
+  h2 ^= len;
+  h3 ^= len;
+  h4 ^= len;
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  h3 = Math.imul(h3 ^ (h3 >>> 16), 2246822507);
+  h3 ^= Math.imul(h4 ^ (h4 >>> 13), 3266489909);
+  h4 = Math.imul(h4 ^ (h4 >>> 16), 2246822507);
+  h4 ^= Math.imul(h3 ^ (h3 >>> 13), 3266489909);
+  return [h1 >>> 0, h2 >>> 0, h3 >>> 0, h4 >>> 0];
 }
 
 /**
@@ -205,11 +281,21 @@ function equalRange(hashes: Uint32Array, hash: number): [number, number] {
  * what keeps every tie-break identical to the Set-based implementation.
  */
 export class VocabLookup {
+  /**
+   * Vocabularies larger than this skip segment indexes (which retain
+   * ~300 bytes/word) and use exact length-band scans instead, bounding
+   * retained segment memory for gigantic vocabularies. Results are
+   * identical; only generation strategy changes. Tests may lower it.
+   */
+  static segmentIndexWordCap = 1_000_000;
+
   readonly words: string[];
   private readonly byLengthWords = new Map<number, string[]>();
   private readonly byLengthIds = new Map<number, number[]>();
   private segmentBuckets: Map<string, SegmentBucket> | null = null;
   private nearSegmentBuckets: Map<string, SegmentBucket> | null = null;
+  private segmentIndexDisabled = false;
+  private nearSegmentIndexDisabled = false;
   private readonly seenStamp: Int32Array;
   private seenGeneration = 0;
 
@@ -379,17 +465,27 @@ export class VocabLookup {
     return buckets;
   }
 
-  private ensureSegmentIndex(signal?: AbortSignal): Map<string, SegmentBucket> {
-    if (!this.segmentBuckets) {
-      this.segmentBuckets = this.buildSegmentBuckets(4, segmentLengthsForCandidateLength, signal);
+  /** Null when the vocabulary exceeds the segment-index cap (exact-scan fallback). */
+  private ensureSegmentIndex(signal?: AbortSignal): Map<string, SegmentBucket> | null {
+    if (this.segmentBuckets) return this.segmentBuckets;
+    if (this.segmentIndexDisabled) return null;
+    if (this.words.length > VocabLookup.segmentIndexWordCap) {
+      this.segmentIndexDisabled = true;
+      return null;
     }
+    this.segmentBuckets = this.buildSegmentBuckets(4, segmentLengthsForCandidateLength, signal);
     return this.segmentBuckets;
   }
 
-  private ensureNearSegmentIndex(signal?: AbortSignal): Map<string, SegmentBucket> {
-    if (!this.nearSegmentBuckets) {
-      this.nearSegmentBuckets = this.buildSegmentBuckets(6, nearSegmentLengthsForCandidateLength, signal);
+  /** Null when capped; built lazily only when repair actually probes it. */
+  private ensureNearSegmentIndex(signal?: AbortSignal): Map<string, SegmentBucket> | null {
+    if (this.nearSegmentBuckets) return this.nearSegmentBuckets;
+    if (this.nearSegmentIndexDisabled) return null;
+    if (this.words.length > VocabLookup.segmentIndexWordCap) {
+      this.nearSegmentIndexDisabled = true;
+      return null;
     }
+    this.nearSegmentBuckets = this.buildSegmentBuckets(6, nearSegmentLengthsForCandidateLength, signal);
     return this.nearSegmentBuckets;
   }
 
@@ -426,7 +522,9 @@ export class VocabLookup {
       const shorter = Math.min(len, t.length);
       return shorter / longer >= 0.7;
     };
-    if (t.length < 8) {
+    const buckets = t.length >= 8 ? this.ensureNearSegmentIndex(signal) : null;
+    if (!buckets) {
+      // Short tokens and capped gigantic vocabularies: exact band scan.
       let checked = 0;
       for (let len = Math.max(6, t.length - 3); len <= t.length + 3; len++) {
         if (!ratioOk(len)) continue;
@@ -437,7 +535,6 @@ export class VocabLookup {
       }
       return false;
     }
-    const buckets = this.ensureNearSegmentIndex(signal);
     const generation = this.nextGeneration();
     let checked = 0;
     for (const segment of partition4Token(t)) {
@@ -499,6 +596,7 @@ export class VocabLookup {
 
   private bestViaSegments(collapsed: string, signal?: AbortSignal): { form: string; distance: number } | null {
     const buckets = this.ensureSegmentIndex(signal);
+    if (!buckets) return this.bestViaLengthBand(collapsed, signal);
     const m = collapsed.length;
     this.seenGeneration++;
     if (this.seenGeneration >= 0x7fffffff) {
@@ -582,31 +680,50 @@ function generationTag(owner: object): string {
 interface HookFingerprint {
   count: number;
   lenSum: number;
-  sumHash: number;
-  xorHash: number;
+  sum0: number;
+  sum1: number;
+  xor0: number;
+  xor1: number;
 }
 
 function newHookFingerprint(): HookFingerprint {
-  return { count: 0, lenSum: 0, sumHash: 0, xorHash: 0 };
+  return { count: 0, lenSum: 0, sum0: 0, sum1: 0, xor0: 0, xor1: 0 };
 }
 
+/**
+ * Fold one word into a commutative 128-bit fingerprint (sum + xor over
+ * independent strong-hash lanes, plus count and total length). Order does
+ * not matter; any added, removed, or swapped word changes the result
+ * with overwhelming probability.
+ */
 function visitHookWord(acc: HookFingerprint, what: unknown): void {
-  const h = wordFingerprint(what);
-  acc.sumHash = (acc.sumHash + Math.imul(h, 2654435761)) >>> 0;
-  acc.xorHash = (acc.xorHash ^ ((h << 13) | (h >>> 19))) >>> 0;
+  const [h1, h2, h3, h4] = strongWordHash(what);
+  acc.sum0 = (acc.sum0 + h1) >>> 0;
+  acc.sum1 = (acc.sum1 + h2) >>> 0;
+  acc.xor0 = (acc.xor0 ^ h3) >>> 0;
+  acc.xor1 = (acc.xor1 ^ h4) >>> 0;
   acc.count++;
   acc.lenSum += typeof what === "string" ? what.length : String(what).length;
 }
 
 function hookFingerprintPart(acc: HookFingerprint): string {
-  return `${acc.count}:${acc.lenSum}:${acc.sumHash.toString(16)}:${acc.xorHash.toString(16)}`;
+  return [
+    acc.count,
+    acc.lenSum,
+    acc.sum0.toString(16),
+    acc.sum1.toString(16),
+    acc.xor0.toString(16),
+    acc.xor1.toString(16),
+  ].join(":");
 }
 
 /**
  * Iterate plugin `lexicon()` / `lemmaTableKeys()` contributions once,
- * collecting the words and a content fingerprint (commutative double hash
- * plus counts). Calling the hooks per query matches the legacy cost model
- * for plugin-sized data while making invalidation content-addressed: any
+ * collecting the words and a content fingerprint (commutative 128-bit
+ * strong hash plus counts; ~29 ms per 500k words — plugin-size
+ * proportional, and still well under the legacy per-query plugin scans).
+ * Calling the hooks per query matches the legacy cost model for
+ * plugin-sized data while making invalidation content-addressed: any
  * added, removed, or swapped word changes the fingerprint. Plugins may
  * additionally expose a `vocabGeneration`/`generation` field, which is
  * folded into the key.
@@ -643,6 +760,17 @@ function collectPluginVocab(plugins: SearchPlugin[]): CollectedPluginVocab {
   return { key: keyParts.join("|"), lexiconWords, lemmaKeysGe5 };
 }
 
+/** Exact sorted-contents equality (both arrays are code-unit sorted). */
+function sameWords(a: VocabLookup, b: VocabLookup): boolean {
+  const aw = a.words;
+  const bw = b.words;
+  if (aw.length !== bw.length) return false;
+  for (let i = 0; i < aw.length; i++) {
+    if (aw[i] !== bw[i]) return false;
+  }
+  return true;
+}
+
 function buildScopes(args: {
   lexBase: Iterable<unknown> | null | undefined;
   prefixBase: Iterable<unknown> | null | undefined;
@@ -654,55 +782,80 @@ function buildScopes(args: {
   const lexiconGe5 = collected.lexiconWords.filter(
     (w): w is string => typeof w === "string" && w.length >= MIN_SPELLING_KEY_LENGTH
   );
-  const lex = new VocabLookup(args.lexBase);
+  // Intern lookups by exact contents within this build: scopes whose
+  // contents coincide (e.g. a tiny plugin whose words are already in the
+  // title vocabulary) share one object — and therefore one pair of
+  // lazily built segment indexes — instead of duplicating ~300
+  // bytes/word of segment tables per distinct scope object. Comparison
+  // is build-time only (length pre-check, early exit); distinct-content
+  // scopes are unaffected.
+  const pool: VocabLookup[] = [];
+  const intern = (candidate: VocabLookup): VocabLookup => {
+    for (const existing of pool) {
+      if (sameWords(existing, candidate)) return existing;
+    }
+    pool.push(candidate);
+    return candidate;
+  };
+  const lex = intern(new VocabLookup(args.lexBase));
   // Plugin `lexicon()` words are few next to index vocabularies, but merging
   // them into the sorted array here keeps every scope a single binary search.
   const lexMerged = collected.lexiconWords.length
-    ? new VocabLookup([...lex.words, ...collected.lexiconWords])
+    ? intern(new VocabLookup([...lex.words, ...collected.lexiconWords]))
     : lex;
-  const surface = new VocabLookup(args.surfaceBase);
+  const surface = intern(new VocabLookup(args.surfaceBase));
   const prefix = args.prefixBase == null
     ? lexMerged
     : collected.lexiconWords.length === 0 && args.prefixBase === args.surfaceBase
       ? surface
-      : new VocabLookup([...(args.prefixBase as Iterable<unknown>), ...collected.lexiconWords]);
+      : intern(new VocabLookup([...(args.prefixBase as Iterable<unknown>), ...collected.lexiconWords]));
   const spelling = collected.lemmaKeysGe5.length
-    ? new VocabLookup([...lexMerged.words, ...collected.lemmaKeysGe5])
+    ? intern(new VocabLookup([...lexMerged.words, ...collected.lemmaKeysGe5]))
     : lexMerged;
   const typo = collected.lexiconWords.length === 0 &&
     collected.lemmaKeysGe5.length === 0 &&
     args.typoBase === args.lexBase
     ? lexMerged
-    : new VocabLookup([
+    : intern(new VocabLookup([
         ...(args.typoBase ?? []),
         ...lexiconGe5,
         ...collected.lemmaKeysGe5,
-      ]);
+      ]));
   return { lex: lexMerged, prefix, spelling, typo, surface };
 }
 
 /**
- * Collections at or below this size are content-hashed per validation, so
- * even same-size in-place swaps invalidate. Above it, validation is
- * identity + size + generation tag: fully hashing a 500k-term vocabulary
- * per query (~60 ms measured) would cost more than the clones this module
- * exists to eliminate, and index vocabularies are build-time snapshots
- * replaced wholesale on re-index (a new generation). Owners that mutate a
- * large vocabulary in place can bump `vocabGeneration`/`generation`.
+ * Engine (index-owned) collections at or below this size are
+ * content-hashed per validation, so even same-size in-place swaps
+ * invalidate. Above it, engine validation is identity + size +
+ * generation tag: index vocabularies are build-time snapshots owned by
+ * the index (replaced wholesale on re-index), so the contract is
+ * replace-don't-mutate — owners that mutate a large index vocabulary in
+ * place must replace the set or bump `vocabGeneration`/`generation`.
+ * Fully hashing a 500k-term engine vocabulary per query (~29 ms strong
+ * hash) would also re-impose a per-query cost this module exists to
+ * eliminate from the hot engine path.
+ *
+ * Direct caller collections are always content-hashed regardless of
+ * size (mode "direct"): they are caller-owned and may be mutated in
+ * place between `analyzeQuery` calls; correctness first, cost (~29 ms
+ * per 500k words) documented on the direct API.
  */
 const SMALL_COLLECTION_HASH_LIMIT = 4096;
 
-function collectionFingerprint(value: unknown): string {
+function collectionFingerprint(value: unknown, mode: "engine" | "direct"): string {
   if (value == null) return "none";
   if (typeof value === "string") {
-    return `str:${value.length}:${hashSubstring(value, 0, value.length).toString(16)}`;
+    const [h1, h2, h3, h4] = strongWordHash(value);
+    return `str:${value.length}:${h1.toString(16)}:${h2.toString(16)}:${h3.toString(16)}:${h4.toString(16)}`;
   }
   if (typeof value !== "object") return `other:${++uncacheableCounter}`;
   const size = iterableSize(value);
+  const isCollection = value instanceof Set || value instanceof Map || Array.isArray(value);
   const hashable =
-    (value instanceof Set || value instanceof Map || Array.isArray(value)) &&
+    isCollection &&
     size >= 0 &&
-    size <= SMALL_COLLECTION_HASH_LIMIT;
+    (mode === "direct" || size <= SMALL_COLLECTION_HASH_LIMIT);
   if (!hashable) return `obj:${objectId(value)}:${size}`;
   const acc = newHookFingerprint();
   for (const entry of value as Iterable<unknown>) visitHookWord(acc, entry);
@@ -723,19 +876,22 @@ const indexScopeCache = new WeakMap<object, IndexScopeEntry>();
 
 /**
  * Scopes for a built search index, cached on the index object itself and
- * validated per query by collection fingerprint (identity + size, plus a
- * content hash for small collections — see SMALL_COLLECTION_HASH_LIMIT),
- * an optional index generation tag, and the plugin content fingerprint.
+ * validated per query by collection fingerprint (engine mode: content
+ * hash for small collections, identity + size above
+ * SMALL_COLLECTION_HASH_LIMIT — see the snapshot contract there), an
+ * optional index generation tag, and the plugin content fingerprint.
  * Re-indexing replaces the index object (and its sets), which misses the
- * cache and rebuilds; in-place mutation detectable by the fingerprint and
- * plugin mutation rebuild as well.
+ * cache and rebuilds; plugin mutation rebuilds as well. The built
+ * `VocabLookup`s copy the index strings at build time (snapshot), so
+ * later in-place mutation of a large index set has no effect until the
+ * set is replaced or the generation bumped.
  */
 export function resolveIndexVocabScopes(index: SearchIndex, plugins: SearchPlugin[]): QueryVocabScopes {
   const titleSet = index.titleTokenSet;
   const surfaceSet = index.surfaceVocabulary || index.titleTokenSet;
   const collected = collectPluginVocab(plugins);
-  const titleFingerprint = collectionFingerprint(titleSet);
-  const surfaceFingerprint = collectionFingerprint(surfaceSet);
+  const titleFingerprint = collectionFingerprint(titleSet, "engine");
+  const surfaceFingerprint = collectionFingerprint(surfaceSet, "engine");
   const generation = generationTag(index);
   const cached = indexScopeCache.get(index);
   if (
@@ -781,9 +937,16 @@ const analyzeScopeCache = new Map<string, QueryVocabScopes>();
 
 /**
  * Scopes for a direct `analyzeQuery` call that did not supply prebuilt
- * scopes. Cached by base-collection fingerprint (identity + size, plus a
- * content hash for small collections) and the plugin content fingerprint
- * (bounded cache; fresh array literals simply rebuild).
+ * scopes. Cached by base-collection fingerprint (direct mode: strong
+ * content hash at any size, so same-size in-place swaps of caller-owned
+ * Sets/Arrays invalidate at 500k words exactly as at 3) and the plugin
+ * content fingerprint (bounded cache; fresh array literals with equal
+ * contents hit the cache). Cost is one strong-hash pass over the caller
+ * collections per call (~29 ms per 500k words, measured) — the direct
+ * API is not the hot engine path (which passes prebuilt scopes).
+ * Non-Set/Map/Array iterables (e.g. one-shot generators) are keyed by
+ * identity: the first build drains them into the lookup snapshot, which
+ * diverges from the legacy re-iteration semantics for one-shot inputs.
  * `prefixLexicon == null` keeps the legacy identity `prefix === lex`.
  */
 export function resolveAnalyzeVocabScopes(args: {
@@ -795,8 +958,8 @@ export function resolveAnalyzeVocabScopes(args: {
   const hasPrefix = args.prefixLexicon != null;
   const collected = collectPluginVocab(args.plugins);
   const key = [
-    collectionFingerprint(lexicon),
-    hasPrefix ? collectionFingerprint(args.prefixLexicon) : "self",
+    collectionFingerprint(lexicon, "direct"),
+    hasPrefix ? collectionFingerprint(args.prefixLexicon, "direct") : "self",
     collected.key,
   ].join("|");
   const cached = analyzeScopeCache.get(key);
