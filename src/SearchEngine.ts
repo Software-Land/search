@@ -1134,7 +1134,10 @@ export class SearchEngine {
       };
       return hits.map((c, i) => ({
         ...c,
-        score: c.score ?? 0,
+        // Production rankCandidates overwrites every candidate's score with
+        // the 6dp-rounded scoreFeatures value; mirror it exactly (related
+        // hits/extras carry the raw unrounded result until ranking).
+        score: Number(scoreFeatures(c.features as never).toFixed(6)),
         rank: ranks ? (ranks[i] as number) : i + 1,
         constraintVsNext:
           i + 1 < hits.length
