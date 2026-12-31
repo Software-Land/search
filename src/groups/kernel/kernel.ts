@@ -150,11 +150,20 @@ export function signatureKey128(facts: Int32Array, slot: number, out: Uint32Arra
   w1 |= (flags & 2048 ? 1 : 0) << 28; // standaloneRecall
   w1 |= (flags & 4096 ? 1 : 0) << 29; // topicalRecall
   w1 |= (flags & 8192 ? 1 : 0) << 30; // equivalentRecall
-  w1 |= (flags & 16384 ? 1 : 0) << 31; // morphology (score-only in prod; kept out of prod signature — see report)
+  // morphologyTitle (bit 14) is SCORE-ONLY and ratified EXCLUDED from the
+  // signature key (§5.3): production constraintSignature does not band it,
+  // and including it would split signature groups that compare identically.
   out[outOff] = w0 >>> 0;
   out[outOff + 1] = w1 >>> 0;
   out[outOff + 2] = (titleTokens & 0xffff) | ((contextual & 0xffff) << 16);
-  out[outOff + 3] = flags & 0x0000c000; // topicalTitle/Primary/Phrase + equivTitle bits collapsed band
+  let w3 = 0;
+  w3 |= flags & 65536 ? 1 : 0; // topicalRecallTitleMatch
+  w3 |= flags & 131072 ? 2 : 0; // topicalPrimaryTitleMatch
+  w3 |= flags & 262144 ? 4 : 0; // topicalRecallPhraseMatch
+  w3 |= flags & 524288 ? 8 : 0; // equivalentRecallTitleMatch
+  w3 |= flags & 1048576 ? 16 : 0; // equivalentRecallBodyMatch
+  w3 |= ((flags >>> 23) & 3) << 5; // directClass band
+  out[outOff + 3] = w3 >>> 0;
 }
 
 /** Rounded score x1e6 from facts. Called once per distinct feature set. */
@@ -168,7 +177,8 @@ export function scoreQ6FromFacts(facts: Int32Array, slot: number, w: ScoreWeight
   s += (facts[b + F.TITLE_COVERAGE_MILLI] | 0) * w.titleCoveragePerMilli;
   s += (facts[b + F.TITLE_PREFIX_QUALITY_MILLI] | 0) * w.titlePrefixQualityPerMilli;
   const cc = facts[b + F.CONFIGURED_CLASS] | 0;
-  if (cc === 1) s += w.configuredFormMilli * 800;
+  // equivNum(form)=0.8 × 1.5 = 1.2 (Phase 1 had a ×800 bug here; fixed Phase 2, caught by score conformance).
+  if (cc === 1) s += 1_200_000;
   else if (cc === 2) s += w.configuredKeyMilli;
   if (flags & 32) s += w.canonicalKey;
   if (flags & 16384) s += w.morphology;

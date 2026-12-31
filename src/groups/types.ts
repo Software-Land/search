@@ -40,7 +40,14 @@ export const F = {
    * 128 dottedSpanComponent, 256 exactTitleOrSummaryPhrase,
    * 512 ordinaryEquivalenceBody, 1024 contextualTitlePrefix,
    * 2048 standaloneRecall, 4096 topicalRecall, 8192 equivalentRecall,
-   * 16384 morphologyTitle, 32768 multiConcept. */
+   * 16384 morphologyTitle (SCORE-ONLY: excluded from signature key, ratified §5.3),
+   * 32768 multiConcept, 65536 topicalRecallTitleMatch, 131072 topicalPrimaryTitleMatch,
+   * 262144 topicalRecallPhraseMatch, 524288 equivalentRecallTitleMatch,
+   * 1048576 equivalentRecallBodyMatch,
+   * bits 23-24 directClass: 0 absent/none, 1 weak, 2 moderate, 3 strong
+   * (producer stamps from classifyDirect; packed finalize already has this column).
+   * Query-constant fields (queryTokenCount band) are excluded from the per-doc
+   * signature key by contract: they cannot split groups within one query. */
   FLAGS: 2,
   /** queryCoverage x 1000 (0..1000). */
   QUERY_COVERAGE_MILLI: 3,
@@ -54,7 +61,14 @@ export const F = {
   LEXICAL_COVERAGE_MILLI: 7,
   /** bodyPhraseCount raw (orders within signature; banded in signature). */
   BODY_PHRASE_COUNT: 8,
-  /** directBodyOccurrenceCount raw (0 = uncomputed/absent, per existing semantics). */
+  /** directBodyOccurrenceCount raw. RATIFIED §5.2 (Phase 2): ALWAYS-COMPUTED
+   * for every candidate in every group-eligible query class. 0 means the
+   * computed count is truly zero. The ineligible sentinel is -1 (uncomputed),
+   * which the builder REJECTS in eligible classes (see queryGroups) instead of
+   * silently grouping on a conflated 0. Production note: packed finalize
+   * currently leaves this 0/uncomputed unless a zero-term related neighbour
+   * exists (SearchEngine._rankPackedFeatured); adoption must either compute
+   * always for weak/none directs or fail closed to the non-grouped path. */
   DIRECT_BODY_OCCURRENCE_COUNT: 9,
   /** phraseAdjacency x 4 (0, 2, 4 for 0, 0.5, 1). */
   PHRASE_ADJACENCY_Q4: 10,
@@ -73,6 +87,41 @@ export const F = {
   /** contextualPrefixQuality x 1000 — signature scalar, only read when contextual. */
   CONTEXTUAL_PREFIX_MILLI: 17,
 } as const;
+
+/** Named FLAGS bits (see F.FLAGS). directClass occupies bits 23-24. */
+export const FLAG = {
+  EXACT_TITLE: 1,
+  EXACT_TITLE_TOKEN: 2,
+  TYPED_SURFACE: 4,
+  CONFIGURED_KEY_TITLE: 8,
+  CONFIGURED_KEY_BODY: 16,
+  CANONICAL_KEY_TITLE: 32,
+  SHORT_LITERAL_LEAD: 64,
+  DOTTED_SPAN: 128,
+  EXACT_TITLE_OR_SUMMARY_PHRASE: 256,
+  ORDINARY_EQUIVALENCE_BODY: 512,
+  CONTEXTUAL_TITLE_PREFIX: 1024,
+  STANDALONE_RECALL: 2048,
+  TOPICAL_RECALL: 4096,
+  EQUIVALENT_RECALL: 8192,
+  MORPHOLOGY_TITLE: 16384,
+  MULTI_CONCEPT: 32768,
+  TOPICAL_RECALL_TITLE: 65536,
+  TOPICAL_PRIMARY_TITLE: 131072,
+  TOPICAL_RECALL_PHRASE: 262144,
+  EQUIVALENT_RECALL_TITLE: 524288,
+  EQUIVALENT_RECALL_BODY: 1048576,
+} as const;
+
+export const DIRECT_CLASS_SHIFT = 23;
+export const DIRECT_CLASS_NONE = 0;
+export const DIRECT_CLASS_WEAK = 1;
+export const DIRECT_CLASS_MODERATE = 2;
+export const DIRECT_CLASS_STRONG = 3;
+
+/** Sentinel for DIRECT_BODY_OCCURRENCE_COUNT when uncomputed. Forbidden in
+ * group-eligible classes (builder rejects); see F.DIRECT_BODY_OCCURRENCE_COUNT. */
+export const OCCURRENCE_UNCOMPUTED = -1;
 
 /** Read/write one fact tuple. Tuples live in typed arrays, never objects. */
 export type EvidenceArrays = {
@@ -132,6 +181,10 @@ export type GroupBuildStats = {
   packedBytes: number;
   /** Allocations used for the group table (contract target: 1 buffer). */
   allocations: number;
+  /** Builder used: "typed" (open-addressing typed arrays) or "map" (Phase 1 baseline). */
+  builderKind?: "typed" | "map";
+  /** Total probes in the typed hash table (typed builder only). */
+  hashTableProbes?: number;
 };
 
 export type PackedLayoutSection = {

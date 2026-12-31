@@ -24,12 +24,14 @@ import { stableFingerprint, stableStringify } from "../stableHash.js";
 import { buildPositionalIndex, positionalIndexOf } from "../indexing/positionalIndex.js";
 import { planBodyPostingPruning } from "../retrieval/exactBlockSkip.js";
 import { buildCorpusGroups } from "./corpusGroups.js";
-import { buildQueryGroups } from "./queryGroups.js";
+import { buildOrdinalRuns, buildSequenceRuns, representativeSkipOverRuns, runStats, type PostingList } from "./evidenceRuns.js";
+import { buildQueryGroups, buildQueryGroupsMap } from "./queryGroups.js";
 import { perSignatureDepths, uniformDepthForDeepest } from "./ranking.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 import { runSelfTest } from "./selftest.js";
 
 type AnyRec = Record<string, any>;
+const cons = (globalThis as unknown as { console: { log: (...a: unknown[]) => void; error: (...a: unknown[]) => void } }).console;
 const proc = (globalThis as unknown as { process?: { argv: string[]; memoryUsage(): { heapUsed: number; rss: number } } }).process;
 const gcFn = (globalThis as unknown as { gc?: () => void }).gc;
 
@@ -301,6 +303,109 @@ function syntheticCeiling(): AnyRec[] {
   return out;
 }
 
+function profilePhase2(): AnyRec {
+  const rng = mulberry32(0xf00d);
+  // 1. Typed vs Map builder at 400k candidates.
+  const typedVsMap: AnyRec[] = [];
+  for (const distinctRatio of [0.01, 0.2]) {
+    const n = 400000;
+    const distinct = Math.max(8, Math.floor(n * distinctRatio));
+    const templates = new Int32Array(distinct * EVIDENCE_FACT_COUNT);
+    for (let t = 0; t < distinct; t++) {
+      const b = t * EVIDENCE_FACT_COUNT;
+      templates[b + F.BODY_CONCEPT_MASK] = 1;
+      templates[b + F.QUERY_COVERAGE_MILLI] = Math.floor(rng() * 1001);
+      templates[b + F.BODY_LEXICAL_MILLI] = Math.floor(rng() * 1001);
+      templates[b + F.BODY_PHRASE_COUNT] = Math.floor(rng() * 4);
+      templates[b + F.DIRECT_BODY_OCCURRENCE_COUNT] = Math.floor(rng() * 3);
+    }
+    const facts = new Int32Array(n * EVIDENCE_FACT_COUNT);
+    const ordinals = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const t = Math.floor(Math.pow(rng(), 1.6) * distinct) % distinct;
+      facts.set(templates.subarray(t * EVIDENCE_FACT_COUNT, (t + 1) * EVIDENCE_FACT_COUNT), i * EVIDENCE_FACT_COUNT);
+      ordinals[i] = i;
+    }
+    const timeBuilder = (fn: (f: Int32Array, o: Int32Array, d: number) => unknown) => {
+      const xs: number[] = [];
+      let last: AnyRec = {};
+      for (let rep = 0; rep < 3; rep++) {
+        const t0 = performance.now();
+        last = fn(facts, ordinals, n) as AnyRec;
+        xs.push(performance.now() - t0);
+      }
+      return { ms: Number(p50(xs).toFixed(2)), last };
+    };
+    const typed = timeBuilder(buildQueryGroups);
+    const map = timeBuilder(buildQueryGroupsMap);
+    typedVsMap.push({
+      n, distinctTemplates: distinct,
+      typedMs: typed.ms, mapMs: map.ms,
+      speedup: Number((map.ms / typed.ms).toFixed(3)),
+      typedProbes: (typed.last.stats as AnyRec)?.hashTableProbes ?? null,
+      featureSetsTyped: typed.last.featureSetCount, featureSetsMap: map.last.featureSetCount,
+      signaturesTyped: typed.last.signatureCount, signaturesMap: map.last.signatureCount,
+      identicalCounts: typed.last.featureSetCount === map.last.featureSetCount && typed.last.signatureCount === map.last.signatureCount,
+    });
+  }
+
+  // 2. Evidence runs on real-profile corpora (25k, 100k), ordinals sorted by id.
+  const postingFor = (docs: AnyRec[], term: string, field: "title" | "body"): PostingList => {
+    const ords: number[] = [];
+    const tfs: number[] = [];
+    docs.forEach((d, i) => {
+      const text = String(d[field] || "");
+      let tf = 0;
+      for (const w of text.toLowerCase().split(/\s+/)) if (w === term) tf++;
+      if (tf > 0) { ords.push(i); tfs.push(tf); }
+    });
+    return { term, field, ordinals: new Int32Array(ords), tfs: new Uint32Array(tfs) };
+  };
+  const runsReport: AnyRec = {};
+  for (const n of [25000, 100000]) {
+    const docs = mixedCorpus(n).slice().sort((a, b) => (String(a.id) < String(b.id) ? -1 : 1));
+    const terms: Array<[string, "body" | "title"]> = [
+      ["network", "body"], ["search", "body"], ["index", "body"], ["the", "body"], ["version", "body"],
+      ["network", "title"], ["search", "title"],
+    ];
+    const rows: AnyRec[] = [];
+    for (const [term, field] of terms) {
+      const p = postingFor(docs, term, field);
+      const ordRuns = buildOrdinalRuns(p);
+      const seqRuns = buildSequenceRuns(p);
+      const st = runStats(p, ordRuns, seqRuns);
+      const dfFrac = n ? p.ordinals.length / n : 0;
+      const entries1M = Math.round(dfFrac * 1000000);
+      const runRate = p.ordinals.length ? ordRuns.length / p.ordinals.length : 0;
+      const runs1M = Math.round(entries1M * runRate);
+      rows.push({
+        term, field,
+        entries: st.entries, dfFrac: Number(dfFrac.toFixed(4)),
+        ordinalRuns: ordRuns.length, sequenceRuns: seqRuns.length,
+        meanOrdinalRunLength: Number(st.meanRunLength.toFixed(3)),
+        meanSequenceRunLength: seqRuns.length ? Number((st.entries / seqRuns.length).toFixed(3)) : 0,
+        largestOrdinalRun: st.largestRun,
+        baselineDocTfBytes: st.baselineDocTfBytes,
+        ordinalRunHeaderBytes: st.ordinalRunHeaderBytes,
+        compressionOrdinalRuns: Number(st.compressionVsBaselineOrdinalRuns.toFixed(3)),
+        sequenceHeaderBytesAdded: st.sequenceRunHeaderBytes,
+        repSkipR10: representativeSkipOverRuns(ordRuns, 10),
+        repSkipR10SequenceHeaders: representativeSkipOverRuns(seqRuns, 10).headersExaminedUntilDone,
+        repSkipR10SingleListHeaders: representativeSkipOverRuns(ordRuns, 10).headersExaminedSingleList,
+        extrapolate1M: {
+          entries: entries1M,
+          ordinalRuns: runs1M,
+          ordinalRunHeaderBytes: runs1M * 12,
+          baselineDocTfBytes: entries1M * 8,
+          compression: entries1M * 8 > 0 && runs1M ? Number(((entries1M * 8) / (runs1M * 12)).toFixed(3)) : 0,
+        },
+      });
+    }
+    runsReport[n] = rows;
+  }
+  return { typedVsMap400k: typedVsMap, evidenceRuns: runsReport };
+}
+
 export async function runProfile(): Promise<AnyRec> {
   const iterations = Number(argVal("iterations", "15"));
   const sizes = argVal("sizes", "5000,25000").split(",").map(Number).filter(Boolean);
@@ -312,10 +417,13 @@ export async function runProfile(): Promise<AnyRec> {
   if (!hasFlag("synthetic-only")) {
     for (const n of sizes) report.sizes[n] = await profileSize(n, iterations);
   }
-  if (!hasFlag("engine-only")) report.synthetic = syntheticCeiling();
+  if (!hasFlag("engine-only")) {
+    report.synthetic = syntheticCeiling();
+    report.phase2 = profilePhase2();
+  }
   return report;
 }
 
 if (proc && proc.argv.some((a) => a.includes("profile"))) {
-  runProfile().then((r) => console.log(JSON.stringify(r, null, 2))).catch((e) => { console.error(e); throw e; });
+  runProfile().then((r) => cons.log(JSON.stringify(r, null, 2))).catch((e) => { cons.error(e); throw e; });
 }

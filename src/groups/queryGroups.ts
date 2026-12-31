@@ -10,13 +10,19 @@
  * signature once per distinct signature key. Full fact equality is verified
  * on every hash hit, so grouping is exact — never approximate.
  *
- * The builder uses JS Maps transiently (prototype); the *retained* table
- * is fully packed. A production builder would hash into an open-addressing
- * typed-array table (contract in report §5.1).
+ * Phase 2: the default builder hashes into an open-addressing typed-array
+ * table (hashTable.ts) for both feature-set and signature grouping; the
+ * Phase 1 JS Map builder is retained as `buildQueryGroupsMap` purely as the
+ * benchmark baseline. Both produce identical group tables (feature ids by
+ * first occurrence). The *retained* table is one packed ArrayBuffer either way.
+ *
+ * §5.2 ratified: DIRECT_BODY_OCCURRENCE_COUNT is ALWAYS-COMPUTED in eligible
+ * classes. The uncomputed sentinel (-1) is rejected here rather than grouped.
  */
+import { TypedHashTable } from "./hashTable.js";
 import { carveLayout, i32View, u32View, u8View } from "./layout.js";
 import { hashFacts, hashRetrieval, scoreQ6FromFacts, signatureKey128, type GroupKernel, tsKernel } from "./kernel/kernel.js";
-import { EVIDENCE_FACT_COUNT, type GroupBuildStats, type PackedLayoutSection } from "./types.js";
+import { EVIDENCE_FACT_COUNT, F, OCCURRENCE_UNCOMPUTED, type GroupBuildStats, type PackedLayoutSection } from "./types.js";
 
 export type GroupTable = {
   layoutBuffer: ArrayBuffer;
@@ -53,35 +59,65 @@ export function bitmapCheaperThanSlice(size: number, docCount: number): boolean 
   return size > 32 && bitmapBytes < size * 4;
 }
 
-export function buildQueryGroups(
+function buildQueryGroupsImpl(
   facts: Int32Array,
   ordinals: Int32Array,
   docCount: number,
-  kernel: GroupKernel = tsKernel,
+  kernel: GroupKernel,
+  useTyped: boolean,
 ): GroupTable {
   const slots = ordinals.length;
-  // Transient builder maps: hash -> feature set index (verified), signature string -> id.
-  const featureByHash = new Map<number, number[]>();
   const featureSlotRep: number[] = []; // representative candidate slot per feature set
   const slotFeature = new Int32Array(slots);
   const retrievalHashes = new Set<number>();
+  const useTable = useTyped ? new TypedHashTable(Math.min(Math.max(slots, 16), 1 << 20)) : null;
+  const featureByHash = useTyped ? null : new Map<number, number[]>();
+  let hashProbes: number | undefined;
 
   for (let s = 0; s < slots; s++) {
+    if ((facts[s * EVIDENCE_FACT_COUNT + F.DIRECT_BODY_OCCURRENCE_COUNT] as number) === OCCURRENCE_UNCOMPUTED) {
+      throw new Error(
+        `uncomputed directBodyOccurrenceCount at slot ${s}: §5.2 always-computed contract ` +
+        `(compute the count for every candidate or fail closed to a non-grouped path)`,
+      );
+    }
     retrievalHashes.add(kernel.hashRetrieval(facts, s));
     const h = kernel.hashFacts(facts, s);
-    let bucket = featureByHash.get(h);
-    if (!bucket) { bucket = []; featureByHash.set(h, bucket); }
-    let found = -1;
-    for (const fid of bucket) {
-      if (factsEqual(facts, s, facts, featureSlotRep[fid] as number)) { found = fid; break; }
-    }
-    if (found < 0) {
-      found = featureSlotRep.length;
-      featureSlotRep.push(s);
-      bucket.push(found);
+    let found: number;
+    if (useTable) {
+      // Inlined probing (no per-slot closure): this is the hot loop.
+      useTable.ensureForInsert();
+      let slot = useTable.slotFor(h);
+      found = -1;
+      for (;;) {
+        hashProbes = (hashProbes ?? 0) + 1;
+        const v = useTable.valAt(slot);
+        if (v < 0) {
+          found = featureSlotRep.length;
+          featureSlotRep.push(s);
+          useTable.setSlot(slot, h, found);
+          break;
+        }
+        if (useTable.hashAt(slot) === (h >>> 0) && factsEqual(facts, s, facts, featureSlotRep[v] as number)) {
+          found = v;
+          break;
+        }
+        slot = useTable.nextSlot(slot);
+      }
+    } else {
+      const map = featureByHash as Map<number, number[]>;
+      let bucket = map.get(h);
+      if (!bucket) { bucket = []; map.set(h, bucket); }
+      let f = -1;
+      for (const fid of bucket) {
+        if (factsEqual(facts, s, facts, featureSlotRep[fid] as number)) { f = fid; break; }
+      }
+      if (f < 0) { f = featureSlotRep.length; featureSlotRep.push(s); bucket.push(f); }
+      found = f;
     }
     slotFeature[s] = found;
   }
+  // hashProbes already counted the inlined feature-table probing above.
 
   const featureCount = featureSlotRep.length;
   const featureFacts = new Int32Array(featureCount * EVIDENCE_FACT_COUNT);
@@ -90,20 +126,41 @@ export function buildQueryGroups(
   const signatureKeysList: number[] = [];
   const featureSignature = new Int32Array(featureCount);
   const signatureByKey = new Map<string, number>();
+  const sigTable = useTyped ? new TypedHashTable(Math.min(Math.max(featureCount, 16), 1 << 20)) : null;
+  const sigHashOf = (w: Uint32Array): number => {
+    let h = 0x9e3779b9;
+    for (let i = 0; i < 4; i++) { h ^= (w[i] as number) | 0; h = Math.imul(h, 0x85ebca6b) >>> 0; }
+    return h >>> 0;
+  };
   for (let fid = 0; fid < featureCount; fid++) {
     const rep = featureSlotRep[fid] as number;
     featureFacts.set(facts.subarray(rep * EVIDENCE_FACT_COUNT, (rep + 1) * EVIDENCE_FACT_COUNT), fid * EVIDENCE_FACT_COUNT);
     featureScoreQ6[fid] = kernel.scoreQ6FromFacts(facts, rep);
     kernel.signatureKey128(facts, rep, sigKeyTmp, 0);
-    const key = `${sigKeyTmp[0]},${sigKeyTmp[1]},${sigKeyTmp[2]},${sigKeyTmp[3]}`;
-    let sid = signatureByKey.get(key);
-    if (sid === undefined) {
-      sid = signatureKeysList.length / 4;
-      signatureByKey.set(key, sid);
-      signatureKeysList.push(sigKeyTmp[0] as number, sigKeyTmp[1] as number, sigKeyTmp[2] as number, sigKeyTmp[3] as number);
+    let sid: number;
+    if (sigTable) {
+      sid = sigTable.getOrInsert(
+        sigHashOf(sigKeyTmp),
+        (cand) => signatureKeysList[cand * 4] === sigKeyTmp[0] && signatureKeysList[cand * 4 + 1] === sigKeyTmp[1] &&
+          signatureKeysList[cand * 4 + 2] === sigKeyTmp[2] && signatureKeysList[cand * 4 + 3] === sigKeyTmp[3],
+        () => {
+          const id = signatureKeysList.length / 4;
+          signatureKeysList.push(sigKeyTmp[0] as number, sigKeyTmp[1] as number, sigKeyTmp[2] as number, sigKeyTmp[3] as number);
+          return id;
+        },
+      );
+    } else {
+      const key = `${sigKeyTmp[0]},${sigKeyTmp[1]},${sigKeyTmp[2]},${sigKeyTmp[3]}`;
+      const existing = signatureByKey.get(key);
+      if (existing === undefined) {
+        sid = signatureKeysList.length / 4;
+        signatureByKey.set(key, sid);
+        signatureKeysList.push(sigKeyTmp[0] as number, sigKeyTmp[1] as number, sigKeyTmp[2] as number, sigKeyTmp[3] as number);
+      } else sid = existing;
     }
     featureSignature[fid] = sid;
   }
+  if (sigTable && hashProbes !== undefined) hashProbes += sigTable.stats().probes;
   const signatureCount = signatureKeysList.length / 4;
 
   // Members per feature set (builder-transient), then packed encoding choice.
@@ -195,6 +252,8 @@ export function buildQueryGroups(
     ranges, bitmaps, slices,
     packedBytes: layout.totalBytes,
     allocations: 1,
+    builderKind: useTyped ? "typed" : "map",
+    ...(hashProbes !== undefined ? { hashTableProbes: hashProbes } : {}),
   };
 
   return {
@@ -207,6 +266,37 @@ export function buildQueryGroups(
     groupCount: featureCount, featureSetCount: featureCount, signatureCount, docCount,
     stats, sections: layout.sections,
   };
+}
+
+/** Default builder: open-addressing typed-array hash tables (Phase 2). */
+export function buildQueryGroups(
+  facts: Int32Array,
+  ordinals: Int32Array,
+  docCount: number,
+  kernel: GroupKernel = tsKernel,
+): GroupTable {
+  return buildQueryGroupsImpl(facts, ordinals, docCount, kernel, true);
+}
+
+/** Phase 1 JS Map builder, retained as benchmark baseline. Identical output. */
+export function buildQueryGroupsMap(
+  facts: Int32Array,
+  ordinals: Int32Array,
+  docCount: number,
+  kernel: GroupKernel = tsKernel,
+): GroupTable {
+  return buildQueryGroupsImpl(facts, ordinals, docCount, kernel, false);
+}
+
+/** Member ordinal at position j inside a group (no full materialization for range/slice). */
+export function memberAt(table: GroupTable, groupId: number, j: number): number {
+  const enc = table.groupEncoding[groupId] as number;
+  if (enc === 0) return (table.groupStart[groupId] as number) + j;
+  if (enc === 1) return table.members[(table.groupOffset[groupId] as number) + j] as number;
+  let seen = 0;
+  let out = -1;
+  forEachMember(table, groupId, (o) => { if (seen === j) out = o; seen++; });
+  return out;
 }
 
 /** Iterate members of one group without materializing an array for range/bitmap. */

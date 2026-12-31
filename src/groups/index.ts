@@ -5,8 +5,10 @@
  */
 export * from "./types.js";
 export * from "./layout.js";
+export * from "./hashTable.js";
 export * from "./kernel/kernel.js";
 export * from "./kernel/wasm.js";
 export * from "./queryGroups.js";
 export * from "./corpusGroups.js";
 export * from "./ranking.js";
+export * from "./evidenceRuns.js";
