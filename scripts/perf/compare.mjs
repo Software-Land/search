@@ -24,16 +24,22 @@ function load(file) {
   const doc = JSON.parse(readFileSync(file, "utf8"));
   const bySize = new Map();
   const failedBySize = new Map();
+  const incompleteBySize = new Map();
   for (const entry of doc.entries || []) {
     const size = entry.size;
-    if (entry.status !== "ok" || !entry.report) {
+    const usable = (entry.status === "ok" || entry.status === "incomplete")
+      && entry.report && !entry.report.error;
+    if (!usable) {
       failedBySize.set(size, (failedBySize.get(size) || 0) + 1);
       continue;
     }
     if (!bySize.has(size)) bySize.set(size, []);
     bySize.get(size).push(entry.report);
+    if (entry.status === "incomplete") {
+      incompleteBySize.set(size, (incompleteBySize.get(size) || 0) + 1);
+    }
   }
-  return { doc, bySize, failedBySize };
+  return { doc, bySize, failedBySize, incompleteBySize };
 }
 
 function median(xs) {
@@ -87,7 +93,14 @@ for (const size of allSizes) {
   const geo = valid.length
     ? Number(Math.exp(valid.reduce((s, r) => s + Math.log(r.speedupP50), 0) / valid.length).toFixed(3))
     : null;
-  out.sizes[size] = { geometricMeanP50: geo, rows };
+  out.sizes[size] = {
+    geometricMeanP50: geo,
+    rows,
+    incompleteRuns: {
+      baseline: base.incompleteBySize.get(size) || 0,
+      candidate: cand.incompleteBySize.get(size) || 0,
+    },
+  };
 }
 
 process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);

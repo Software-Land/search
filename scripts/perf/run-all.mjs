@@ -109,10 +109,13 @@ async function main() {
       if (existsSync(childOut)) {
         try { report = JSON.parse(readFileSync(childOut, "utf8")); } catch (e) { parseError = String(e); }
       }
-      // A complete report without an error field is authoritative even if
-      // the child was later killed (e.g. fatal probe after interim write);
-      // exit code/signal are still recorded on the entry.
-      const status = report && !report.error ? "ok" : "failed";
+      // A complete final report without an error field is authoritative
+      // even if the child was later killed; an interim report (probe
+      // still pending: child died during the probe) is usable but
+      // visibly "incomplete", never silently "ok". Exit code/signal
+      // are recorded on the entry either way.
+      const probePending = Boolean(report?.build?.noArtifactProbe?.pending);
+      const status = report && !report.error ? (probePending ? "incomplete" : "ok") : "failed";
       const entry = {
         run,
         size,
@@ -150,7 +153,9 @@ async function main() {
     entries,
   };
   writeFileSync(outPath, JSON.stringify(combined, null, 2));
-  process.stdout.write(`wrote ${outPath} (${entries.filter((e) => e.status === "ok").length}/${entries.length} ok)\n`);
+  const nOk = entries.filter((e) => e.status === "ok").length;
+  const nIncomplete = entries.filter((e) => e.status === "incomplete").length;
+  process.stdout.write(`wrote ${outPath} (${nOk}/${entries.length} ok${nIncomplete ? `, ${nIncomplete} incomplete` : ""})\n`);
 }
 
 main().catch((err) => {

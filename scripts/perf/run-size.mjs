@@ -23,7 +23,7 @@
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
-import { writeFileSync, renameSync } from "node:fs";
+import { writeFileSync, renameSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import {
@@ -344,41 +344,59 @@ async function main() {
     identity[q.id] = { matchAllModes: hashes.size === 1, keyHashes: keys, distinctHashes: [...uniq] };
   }
 
+  const probeRelationships = authored.documentRelationships ?? null;
+  let probeEngine = null;
+
+  // Retained snapshot with the primary engine still alive: release the
+  // caller's references (artifact envelope, authored state, documents
+  // array) so this measures engine state retained after the caller
+  // drops its inputs. Before the interim write so even an
+  // interim-only report carries the retained stage.
+  lexicalIndex = null;
+  authored = null;
+  documents.length = 0;
+  snap("retained-after-drop-post-gc", { gc: true });
+
   // Persist primary measurements BEFORE the best-effort probe: a fatal
   // probe failure (heap abort, SIGKILL) then leaves a complete interim
   // report on disk instead of discarding finished measurements. The
-  // final write below rewrites it with probe + retained-snapshot data.
-  // Drop the primary engine/authored/artifact first (probe needs only
-  // documents + relationshipMap + relationships) so the interim write
-  // itself has heap headroom even near the limit.
-  const probeRelationships = authored.documentRelationships ?? null;
-  engine = null;
-  authored = null;
-  lexicalIndex = null;
+  // final write below rewrites it with the probe result; run-all
+  // marks probe-pending reports "incomplete", not "ok".
   try {
     await writeReport({ pending: true, note: "interim report written before no-artifact probe; rewritten on completion" });
   } catch (interimErr) {
     log(`interim report failed (final write will retry): ${interimErr?.message || interimErr}`);
   }
 
-  // Secondary probe: compile-at-index (no supplied artifact) build time.
+  // Secondary probe: compile-at-index (no supplied artifact) build time
+  // on a freshly generated corpus with fresh plugin instances, so the
+  // measured build is cold (the primary run above already exercised
+  // its own document/plugin objects). The primary engine is released
+  // first to give the probe heap headroom.
   phase = "no-artifact-probe";
   let noArtifactProbe = null;
-  let probeEngine = null;
   if (size <= artifactProbeMax) {
     try {
       // Best-effort secondary probe: a failure here must never discard the
       // primary measurements above. GC first so leftover state from the
       // query modes does not inflate the probe's peak pressure.
       if (typeof globalThis.gc === "function") { globalThis.gc(); globalThis.gc(); }
+      engine = null;
+      const probeDocuments = generateCorpus(size, seed);
+      const probeAuthored = compileAuthoredRelevance({
+        configuredConcepts: CONFIGURED_CONCEPTS,
+        relationshipMap,
+        documents: probeDocuments,
+      });
+      const probePlugins = [morphology(), ...(probeAuthored.plugins || [])];
       probeEngine = SearchEngine.create({
         schema: SCHEMA,
-        plugins,
+        plugins: probePlugins,
         documentRelationships: probeRelationships,
         retriever: "indexed",
       });
       const t0 = performance.now();
-      const info = await probeEngine.index(documents);
+      const info = await probeEngine.index(probeDocuments);
       noArtifactProbe = { indexMs: Number((performance.now() - t0).toFixed(1)), indexInfo: info };
       log(`no-artifact index ${noArtifactProbe.indexMs} ms`);
     } catch (probeErr) {
@@ -388,12 +406,8 @@ async function main() {
   } else {
     noArtifactProbe = { skipped: true, reason: `size ${size} > --artifact-probe-max ${artifactProbeMax}` };
   }
-
-  phase = "retained-snapshot";
-  documents.length = 0;
   relationshipMap = null;
   probeEngine = null;
-  snap("retained-after-drop-post-gc", { gc: true });
 
   // writeReport is a hoisted function declaration (defined below); the
   // interim call above already persisted modes/identity/build data.
@@ -453,7 +467,7 @@ async function main() {
     writeFileSync(tmpPath, JSON.stringify(report, null, 2));
     renameSync(tmpPath, outPath);
   }
-  writeReport(noArtifactProbe);
+  await writeReport(noArtifactProbe);
   log(`wrote ${outPath}`);
 }
 
@@ -465,7 +479,15 @@ main().catch((err) => {
     const outIdx = process.argv.indexOf("--out");
     const outArg = process.argv.find((a) => a.startsWith("--out="))?.slice(6)
       || (outIdx >= 0 ? process.argv[outIdx + 1] : undefined);
+    // Never clobber a usable interim/final report with the error record.
+    let keepExisting = false;
     if (outArg) {
+      try {
+        const existing = JSON.parse(readFileSync(outArg, "utf8"));
+        keepExisting = Boolean(existing && !existing.error && existing.modes);
+      } catch { keepExisting = false; }
+    }
+    if (outArg && !keepExisting) {
       writeFileSync(outArg, JSON.stringify({
         harness: "scripts/perf/run-size v1",
         error: { phase, message: String(err?.message || err), stack: message },
