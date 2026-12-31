@@ -170,9 +170,32 @@ export function assertAnalyzedEqual(actual, expected, label, opts) {
 /**
  * Engine _prepareQuery superset rule: analyze step (token identities,
  * configured occupancy, prefix/completion metadata) must match direct
- * analyzeQuery exactly; the engine may only ADD typo-companion concepts
- * (marked with `distance`) plus their alternatives.
+ * analyzeQuery exactly. Concepts and alternatives are compared as
+ * multisets in both directions: every direct concept/alternative must
+ * still be present in the engine analysis, and the engine may only ADD
+ * typo-companion concepts (marked with `distance`) plus their
+ * single-token typo alternatives (`typo-correction` / `repeat-collapse`).
  */
+function multisetDiff(actualList, expectedList) {
+  const remaining = new Map();
+  for (const item of expectedList) {
+    const key = stableStringify(item);
+    remaining.set(key, (remaining.get(key) || 0) + 1);
+  }
+  const extra = [];
+  for (const item of actualList) {
+    const key = stableStringify(item);
+    const count = remaining.get(key) || 0;
+    if (count > 0) remaining.set(key, count - 1);
+    else extra.push(item);
+  }
+  const missing = [];
+  for (const [key, count] of remaining) {
+    for (let i = 0; i < count; i++) missing.push(key);
+  }
+  return { extra, missing };
+}
+
 export function assertEngineAnalysisSuperset(engineQuery, directQuery, label) {
   const e = canonicalAnalyzed(engineQuery);
   const d = canonicalAnalyzed(directQuery);
@@ -181,12 +204,25 @@ export function assertEngineAnalysisSuperset(engineQuery, directQuery, label) {
       throw new Error(`engine-vs-direct analyzer mismatch [${label}] field=${field} engine=${JSON.stringify(e[field])?.slice(0, 400)} direct=${JSON.stringify(d[field])?.slice(0, 400)}`);
     }
   }
-  const directKeys = new Set(d.concepts.map((c) => stableStringify(c)));
-  const extra = e.concepts.filter((c) => !directKeys.has(stableStringify(c)));
-  for (const c of extra) {
+  const conceptDiff = multisetDiff(e.concepts, d.concepts);
+  if (conceptDiff.missing.length) {
+    throw new Error(`engine dropped direct concept [${label}] missing=${conceptDiff.missing[0].slice(0, 300)}`);
+  }
+  for (const c of conceptDiff.extra) {
     if (typeof c.distance !== "number") {
       throw new Error(`engine added non-typo concept [${label}] ${JSON.stringify(c).slice(0, 300)}`);
     }
   }
-  return { extraTypoCompanions: extra.length };
+  const alternativeDiff = multisetDiff(e.alternatives, d.alternatives);
+  if (alternativeDiff.missing.length) {
+    throw new Error(`engine dropped direct alternative [${label}] missing=${alternativeDiff.missing[0].slice(0, 300)}`);
+  }
+  for (const a of alternativeDiff.extra) {
+    const isTypoCompanion =
+      (a.source === "typo-correction" || a.source === "repeat-collapse") && a.tokens.length === 1;
+    if (!isTypoCompanion) {
+      throw new Error(`engine added non-typo alternative [${label}] ${JSON.stringify(a).slice(0, 300)}`);
+    }
+  }
+  return { extraTypoCompanions: conceptDiff.extra.length, extraTypoAlternatives: alternativeDiff.extra.length };
 }

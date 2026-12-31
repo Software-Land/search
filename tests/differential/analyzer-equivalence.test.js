@@ -93,6 +93,46 @@ describe("analyzer determinism and engine-vs-direct differential", () => {
   });
 });
 
+describe("analyzer superset oracle fails closed (regression)", () => {
+  const baseConcept = { id: "search", kind: "term", forms: ["searching", "search"], provenance: "surface" };
+  const baseAlternative = { tokens: ["search"], source: "typo-correction", confidence: 0.85 };
+  const direct = () => ({ concepts: [{ ...baseConcept }], alternatives: [{ ...baseAlternative, tokens: [...baseAlternative.tokens] }] });
+
+  test("dropped direct concept throws", () => {
+    expect(() => assertEngineAnalysisSuperset({ concepts: [], alternatives: direct().alternatives }, direct(), "missing-concept"))
+      .toThrow(/dropped direct concept/);
+  });
+
+  test("dropped direct alternative throws", () => {
+    expect(() => assertEngineAnalysisSuperset({ concepts: direct().concepts, alternatives: [] }, direct(), "missing-alternative"))
+      .toThrow(/dropped direct alternative/);
+  });
+
+  test("extra non-typo or multi-token alternative throws", () => {
+    const withPrefix = { concepts: direct().concepts, alternatives: [...direct().alternatives, { tokens: ["x", "y"], source: "final-token-prefix", confidence: 0.9 }] };
+    expect(() => assertEngineAnalysisSuperset(withPrefix, direct(), "extra-prefix-alternative")).toThrow(/non-typo alternative/);
+    const withMultiTypo = { concepts: direct().concepts, alternatives: [...direct().alternatives, { tokens: ["a", "b"], source: "typo-correction", confidence: 0.85 }] };
+    expect(() => assertEngineAnalysisSuperset(withMultiTypo, direct(), "extra-multi-token-alternative")).toThrow(/non-typo alternative/);
+  });
+
+  test("extra non-typo concept throws", () => {
+    const engine = {
+      concepts: [...direct().concepts, { id: "other", kind: "term", forms: ["other"], provenance: "surface" }],
+      alternatives: direct().alternatives,
+    };
+    expect(() => assertEngineAnalysisSuperset(engine, direct(), "extra-concept")).toThrow(/non-typo concept/);
+  });
+
+  test("added typo companion concept + alternative passes", () => {
+    const engine = {
+      concepts: [...direct().concepts, { id: "searching", kind: "term", forms: ["searching"], provenance: "edit-distance", distance: 1 }],
+      alternatives: [...direct().alternatives, { tokens: ["searching"], source: "typo-correction", confidence: 0.85 }],
+    };
+    expect(assertEngineAnalysisSuperset(engine, direct(), "typo-companion-ok"))
+      .toEqual({ extraTypoCompanions: 1, extraTypoAlternatives: 1 });
+  });
+});
+
 describe("morphology semantics (lemma vs canonical)", () => {
   test("built-in heuristic stems are lemma-only; table lemmas are canonical", () => {
     const heuristic = analyzeQuery("searching", { plugins: [morphology()] });
