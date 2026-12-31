@@ -14,6 +14,7 @@
  * engine/index. When K wires SearchEngine, the adapter belongs there and can
  * delegate to `groupSearchOverFacts` unchanged.
  */
+import { throwIfAborted } from "../cancel.js";
 import { packEvidenceInputs, producerEligibility, type GroupEvidenceInput } from "./groupEvidence.js";
 import { buildQueryGroups, type GroupTable } from "./queryGroups.js";
 import { computeRetainProof, type RetainProof } from "./groupPruning.js";
@@ -41,7 +42,7 @@ export type GroupSearchResult =
       mode: "grouped";
       plan: Extract<GroupPlan, { mode: "grouped" }>;
       table: GroupTable;
-      proof: RetainProof;
+      proof: RetainProof | null;
       ranking: GroupRankingResult;
       /** false only if a future builder breaks split-by-fact (audit). */
       relationshipSplitOk: boolean;
@@ -54,15 +55,23 @@ export function groupSearchOverFacts(input: GroupSearchInput): GroupSearchResult
   if (input.masks.length !== n || input.ordinals.length !== n) {
     return { mode: "fail-closed", reasons: ["candidate-count-mismatch"] };
   }
-  // Producer eligibility over the whole candidate set (fail-closed batch).
-  let unmodelled = false;
+  // Producer eligibility over the whole candidate set (fail-closed batch):
+  // ANY ineligible candidate fails the whole run closed with reasons —
+  // grouping must never silently proceed on defaulted facts (review §3c).
+  // (The old unmodelled-score-term scan was dead code: producerEligibility
+  // no longer emits that tag, and score terms are modelled facts 18-23.)
   let eligibleCount = 0;
+  const ineligibleReasons: string[] = [];
   for (const ev of input.evidences) {
+    throwIfAborted(input.plan.signal);
     const e = producerEligibility(ev);
     if (e.eligible) eligibleCount++;
-    if (e.reasons.some((r) => r.startsWith("unmodelled-score-term"))) unmodelled = true;
+    else ineligibleReasons.push(...e.reasons);
   }
-  const plan = planGroupQuery({ ...input.plan, unmodelledScoreTermsPresent: unmodelled });
+  if (ineligibleReasons.length > 0) {
+    return { mode: "fail-closed", reasons: [...new Set(ineligibleReasons)] };
+  }
+  const plan = planGroupQuery(input.plan);
   if (plan.mode === "fail-closed") return { mode: "fail-closed", reasons: plan.reasons };
 
   let facts: Int32Array;
@@ -72,15 +81,19 @@ export function groupSearchOverFacts(input: GroupSearchInput): GroupSearchResult
     return { mode: "fail-closed", reasons: [err instanceof Error ? err.message : String(err)] };
   }
   const ordinals = Int32Array.from(input.ordinals);
-  const table = buildQueryGroups(facts, ordinals, input.docCount, input.kernel ?? tsKernel);
-  const proof = computeRetainProof(table, {
-    limit: plan.limit,
-    relatedLimit: plan.relatedLimit,
-    strategy: plan.strategy,
-    withinOrder: plan.withinOrder,
-    weakPackEligible: plan.weakPackEligible,
-  });
-  if (!proof.sound) return { mode: "fail-closed", reasons: [proof.failReason ?? "proof-unsound"] };
+  throwIfAborted(input.plan.signal);
+  const table = buildQueryGroups(facts, ordinals, input.docCount, input.kernel ?? tsKernel, input.plan.signal);
+  let proof: RetainProof | null = null;
+  if (plan.retainProofEnabled) {
+    proof = computeRetainProof(table, {
+      limit: plan.limit,
+      relatedLimit: plan.relatedLimit,
+      strategy: plan.strategy,
+      signal: input.plan.signal,
+    });
+    if (!proof.sound) return { mode: "fail-closed", reasons: [proof.failReason ?? "proof-unsound"] };
+  }
+  throwIfAborted(input.plan.signal);
   const ranking = rankGrouped(table, input.compareSignatures, input.plan);
   return {
     mode: "grouped",

@@ -39,10 +39,10 @@ export type ScoreWeightsQ6 = {
 export const DEFAULT_WEIGHTS_Q6: ScoreWeightsQ6 = {
   exactTitle: 5_000_000,
   exactTitleToken: 1_600_000,
-  queryCoveragePerMilli: 2_400, // 2.4 * milli / 1000 * 1e6 = milli*2400
-  titleCoveragePerMilli: 1_200,
-  titlePrefixQualityPerMilli: 1_800,
-  configuredFormMilli: 1_200, // 1.5 * 0.8
+  queryCoveragePerMilli: 240, // 2.4 * fx / 10000 * 1e6 = fx*240 (field name historical; unit is 1e4)
+  titleCoveragePerMilli: 120,
+  titlePrefixQualityPerMilli: 180,
+  configuredFormMilli: 1_200_000, // 1.5 * 0.8 (was dormant at 1200 while score hardcoded 1200000)
   configuredKeyMilli: 1_500_000,
   canonicalKey: 1_300_000,
   morphology: 400_000,
@@ -52,14 +52,17 @@ export const DEFAULT_WEIGHTS_Q6: ScoreWeightsQ6 = {
   shortLiteralLead: 1_700_000,
   dottedSpan: 900_000,
   phraseAdjacencyPerQ4: 200_000, // 0.8 * (q4/4)
-  bodyLexicalPerMilli: 250, // BODY_LEXICAL_SCORE_COEFFICIENT=0.25
-  relationshipPerMilli: 450,
+  bodyLexicalPerMilli: 25, // BODY_LEXICAL_SCORE_COEFFICIENT=0.25 per fx unit
+  relationshipPerMilli: 45,
 };
 
-export const FULL_MILLI = 999;
-export const TWO_THIRDS_MILLI = 667;
-export const MODERATE_PREFIX_MILLI = 500;
-export const TITLE_COVERAGE_BAND_MILLI = 800;
+// Band thresholds in fx10000 units, matching production float bands on the
+// 4dp grid exactly: FULL 0.999 -> 9990; TWO_THIRDS 2/3 -> smallest 4dp value
+// >= 2/3 is 0.6667 -> 6667; MODERATE_PREFIX 0.5 -> 5000; TITLE_COV 0.8 -> 8000.
+export const FULL_MILLI = 9990;
+export const TWO_THIRDS_MILLI = 6667;
+export const MODERATE_PREFIX_MILLI = 5000;
+export const TITLE_COVERAGE_BAND_MILLI = 8000;
 
 /** FNV-1a style mix over the 16 facts. Integer-only, allocation-free. */
 export function hashFacts(facts: Int32Array, slot: number): number {
@@ -189,7 +192,7 @@ export function scoreQ6FromFacts(facts: Int32Array, slot: number, w: ScoreWeight
   s += (facts[b + F.TITLE_PREFIX_QUALITY_MILLI] | 0) * w.titlePrefixQualityPerMilli;
   const cc = facts[b + F.CONFIGURED_CLASS] | 0;
   // equivNum(form)=0.8 × 1.5 = 1.2 (Phase 1 had a ×800 bug here; fixed Phase 2, caught by score conformance).
-  if (cc === 1) s += 1_200_000;
+  if (cc === 1) s += w.configuredFormMilli;
   else if (cc === 2) s += w.configuredKeyMilli;
   if (flags & 32) s += w.canonicalKey;
   if (flags & 16384) s += w.morphology;
@@ -203,27 +206,44 @@ export function scoreQ6FromFacts(facts: Int32Array, slot: number, w: ScoreWeight
   s += (facts[b + F.PHRASE_ADJACENCY_Q4] | 0) * w.phraseAdjacencyPerQ4;
   s += (facts[b + F.BODY_LEXICAL_MILLI] | 0) * w.bodyLexicalPerMilli;
   s += (facts[b + F.RELATIONSHIP_STRENGTH_MILLI] | 0) * w.relationshipPerMilli;
-  s += (facts[b + F.STANDALONE_RECALL_SCORE_MILLI] | 0) * 1000;
-  s += (facts[b + F.TOPICAL_RECALL_SCORE_MILLI] | 0) * 1000;
-  s += (facts[b + F.EQUIVALENT_RECALL_SCORE_MILLI] | 0) * 1000;
-  s += (facts[b + F.CONFIGURED_FORM_EVIDENCE_MILLI] | 0) * 800;
+  s += (facts[b + F.STANDALONE_RECALL_SCORE_MILLI] | 0) * 100;
+  s += (facts[b + F.TOPICAL_RECALL_SCORE_MILLI] | 0) * 100;
+  s += (facts[b + F.EQUIVALENT_RECALL_SCORE_MILLI] | 0) * 100;
+  s += (facts[b + F.CONFIGURED_FORM_EVIDENCE_MILLI] | 0) * 80;
   s += (facts[b + F.CONFIGURED_PREFIX_RECALL_MILLI] | 0) * w.bodyLexicalPerMilli;
-  s += (facts[b + F.RETRIEVAL_SCORE_MILLI] | 0) * 1000;
+  s += (facts[b + F.RETRIEVAL_SCORE_MILLI] | 0) * 100;
   return s | 0;
 }
 
 /**
- * Within-signature order key: returns <0 if a ranks above b.
- * Mirrors compareScoreThenWeakBodyThenId structure (score desc, then
- * weak pack bodyPhraseCount desc when both eligible, then id asc).
- * Ordinals follow sorted ids in this engine, so ordinal asc == id asc.
+ * Production within-signature pairwise order (rankTieBreak.ts
+ * compareScoreThenWeakBodyThenId, exactly): rounded score desc; then
+ * bodyPhraseCount desc ONLY when BOTH candidates are weak-pack eligible
+ * (per-candidate fact 25, producer-computed via the production predicate —
+ * no global boolean exists); then equivalentRecallBodyOccurrenceCount desc
+ * ONLY when BOTH are equivalent-body-only (facts 26/24); then ordinal asc
+ * (ordinals follow sorted ids in this engine, so ordinal asc == id asc).
+ * Returns <0 iff a ranks above b. This is a PAIRWISE comparator, not a sort
+ * key: callers must Array.sort with it (as production does), never precompute
+ * a transitive key.
  */
 export function compareWithinScore(
-  scoreA: number, bodyPhraseA: number, weakPackA: boolean, ordA: number,
-  scoreB: number, bodyPhraseB: number, weakPackB: boolean, ordB: number,
+  factsA: Int32Array, slotA: number, scoreA: number, ordA: number,
+  factsB: Int32Array, slotB: number, scoreB: number, ordB: number,
 ): number {
   if (scoreB !== scoreA) return scoreB - scoreA;
-  if (weakPackA && weakPackB && bodyPhraseB !== bodyPhraseA) return bodyPhraseB - bodyPhraseA;
+  const aBase = slotA * EVIDENCE_FACT_COUNT;
+  const bBase = slotB * EVIDENCE_FACT_COUNT;
+  if ((factsA[aBase + F.WEAK_PACK_ELIGIBLE] | 0) !== 0 && (factsB[bBase + F.WEAK_PACK_ELIGIBLE] | 0) !== 0) {
+    const ca = factsA[aBase + F.BODY_PHRASE_COUNT] | 0;
+    const cb = factsB[bBase + F.BODY_PHRASE_COUNT] | 0;
+    if (cb !== ca) return cb - ca;
+  }
+  if ((factsA[aBase + F.EQUIVALENT_BODY_ONLY] | 0) !== 0 && (factsB[bBase + F.EQUIVALENT_BODY_ONLY] | 0) !== 0) {
+    const ca = factsA[aBase + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] | 0;
+    const cb = factsB[bBase + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] | 0;
+    if (cb !== ca) return cb - ca;
+  }
   return ordA - ordB;
 }
 

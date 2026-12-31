@@ -33,6 +33,8 @@
  * class definition can never drift from ranking.
  */
 import { classifyDirect } from "../features/features.js";
+import { isEquivalentRecallBodyOnly } from "../ranking/constraints.js";
+import { isWeakSingleTokenBodyPack } from "../ranking/rankTieBreak.js";
 import type { DirectClass, RelevanceKind } from "../types.js";
 // DirectClass already includes "none" (types.d.ts); the stamped band is 0
 // only for a genuinely classified "none", never for absent.
@@ -64,6 +66,16 @@ export type GroupEvidenceInput = {
   equivalentRecallMatch?: boolean;
   morphologyMatch?: boolean;
   coverageConceptCount?: number;
+  /** Attestation that directBodyOccurrenceCount was COMPUTED for this
+   * candidate (production 0 conflates uncomputed and true zero). Required
+   * true by the producer (Phase 4-A); absence fails closed. */
+  occurrenceComputed?: boolean;
+  /** Tier-3 order count (fact 24). Required integer >= 0. */
+  equivalentRecallBodyOccurrenceCount?: number;
+  /** Consumed by the weak-pack predicate; required [0,1] 4dp. */
+  configuredFormCoverage?: number;
+  /** Consumed by the weak-pack predicate; required integer >= 1. */
+  queryTokenCount?: number;
   topicalRecallTitleMatch?: boolean;
   topicalPrimaryTitleMatch?: boolean;
   topicalRecallPhraseMatch?: boolean;
@@ -87,6 +99,15 @@ export type GroupEvidenceInput = {
   relationshipStrength?: number;
   titleTokenCount?: number;
   contextualPrefixQuality?: number;
+  /** Read by classifyDirect (configured-form body match classifies moderate);
+   * carried from Bugbot autofix 266d963's type hunk, kept after its revert. */
+  configuredFormBodyMatch?: boolean;
+  /** Read by classifyDirect (summary/body mentions classify as weak). */
+  configuredConceptFieldEvidence?: {
+    title: false | "key" | "form";
+    summary: false | "key" | "form";
+    body: false | "key" | "form";
+  };
   /** Stamped class; derived via classifyDirect when absent. */
   directClass?: DirectClassName;
   // Score-only modelled terms (facts 18-23, schema v2):
@@ -123,15 +144,82 @@ export function stampDirectClass(input: GroupEvidenceInput): DirectClassName {
 }
 
 /**
- * Non-throwing eligibility check. Reasons are stable machine-readable tags.
- * Score terms are modelled (facts 18-23) so they no longer block eligibility;
- * they DO split feature sets, which is the sound behaviour.
+ * Non-throwing eligibility check (Phase 4-A strictness, review §3c/§4).
+ * Fail-closed rules: (a) the six score fields (facts 18-23), all fraction
+ * fields, and the consumed count fields must be PRESENT — silent default-0
+ * is forbidden because absence means "unmodelled", not zero evidence;
+ * (b) every float must be exactly representable on the production 4dp grid
+ * (kernel fx10000 facts are exact iff inputs are; strengths/contextual
+ * prefix are raw floats in production signatures, so arbitrary precision
+ * fails closed rather than merging); (c) ranges/enums validated
+ * (versionMatch banana, negative/fractional counts, strength overflow all
+ * rejected); (d) occurrence requires the occurrenceComputed attestation.
+ * Reasons are stable machine-readable tags.
  */
+const VERSION_MATCH_VALUES: readonly string[] = ["compact-weak", "dotted-weak", "dotted", "compact-dotted"];
+const FRACTION_FIELDS: readonly (readonly [string, number, number])[] = [
+  ["queryCoverage", 0, 1],
+  ["titleCoverage", 0, 1],
+  ["titlePrefixQuality", 0, 1],
+  ["bodyLexicalMatch", 0, 1],
+  ["lexicalConceptCoverage", 0, 1],
+  ["contextualPrefixQuality", 0, 1],
+  ["configuredFormCoverage", 0, 1],
+  ["configuredFormEvidence", 0, 1],
+  ["relationshipStrength", 0, 1.5],
+  ["standaloneRecallScore", 0, 10],
+  ["topicalRecallScore", 0, 10],
+  ["equivalentRecallScore", 0, 10],
+  ["configuredPrefixRecallScore", 0, 10],
+  ["retrievalScore", -10, 10],
+];
+const COUNT_FIELDS: readonly string[] = [
+  "bodyPhraseCount",
+  "directBodyOccurrenceCount",
+  "equivalentRecallBodyOccurrenceCount",
+  "titleTokenCount",
+  "typoDistance",
+  "queryTokenCount",
+  "coverageConceptCount",
+];
+
 export function producerEligibility(input: GroupEvidenceInput): { eligible: boolean; reasons: string[] } {
   const reasons: string[] = [];
+  const rec = input as unknown as Record<string, unknown>;
+  for (const [name, lo, hi] of FRACTION_FIELDS) {
+    const v = rec[name];
+    if (v === undefined) {
+      reasons.push(`missing:${name}`);
+    } else if (typeof v !== "number" || !Number.isFinite(v) || Math.abs(v * 10000 - Math.round(v * 10000)) >= 1e-6) {
+      reasons.push(`not-4dp:${name}`);
+    } else if (v < lo || v > hi) {
+      reasons.push(`range:${name}`);
+    }
+  }
+  for (const name of COUNT_FIELDS) {
+    const v = rec[name];
+    if (v === undefined) {
+      reasons.push(`missing:${name}`);
+    } else if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+      reasons.push(`invalid-count:${name}`);
+    }
+  }
   const occ = input.directBodyOccurrenceCount;
-  if (typeof occ !== "number" || !Number.isFinite(occ) || occ === OCCURRENCE_UNCOMPUTED || occ < 0) {
+  if (typeof occ !== "number" || !Number.isInteger(occ) || occ < 0 || input.occurrenceComputed !== true) {
     reasons.push("occurrence-uncomputed");
+  }
+  if (typeof input.titleTokenCount === "number" && input.titleTokenCount > 65535) {
+    reasons.push("range:titleTokenCount");
+  }
+  if (
+    input.versionMatch !== undefined &&
+    input.versionMatch !== false &&
+    !VERSION_MATCH_VALUES.includes(input.versionMatch as string)
+  ) {
+    reasons.push("invalid-version-match");
+  }
+  if (input.relevanceKind !== "direct" && input.relevanceKind !== "related") {
+    reasons.push("invalid-relevance-kind");
   }
   if (input.directClass !== undefined && !(DIRECT_CLASS_NAMES as readonly string[]).includes(input.directClass)) {
     reasons.push("invalid-direct-class");
@@ -139,15 +227,23 @@ export function producerEligibility(input: GroupEvidenceInput): { eligible: bool
   if (input.typoTier !== undefined && input.typoTier !== 0 && input.typoTier !== 1 && input.typoTier !== 2) {
     reasons.push("invalid-typo-tier");
   }
+  if (
+    input.phraseAdjacency !== undefined &&
+    input.phraseAdjacency !== 0 &&
+    input.phraseAdjacency !== 0.5 &&
+    input.phraseAdjacency !== 1
+  ) {
+    reasons.push("invalid-phrase-adjacency");
+  }
   return { eligible: reasons.length === 0, reasons };
 }
 
-function milli(v: number | undefined): number {
-  return Math.round((v || 0) * 1000);
+function fx(v: number | undefined): number {
+  return Math.round((v || 0) * 10000);
 }
 
 /**
- * Stamp one evidence tuple into `out[slot * 18 .. slot * 18 + 18)`.
+ * Stamp one evidence tuple into `out[slot * EVIDENCE_FACT_COUNT .. +EVIDENCE_FACT_COUNT)`.
  * Throws GroupEvidenceError when ineligible (fail-closed).
  */
 export function stampEvidenceFacts(input: GroupEvidenceInput, out: Int32Array, slot: number): void {
@@ -180,11 +276,11 @@ export function stampEvidenceFacts(input: GroupEvidenceInput, out: Int32Array, s
   out[b + F.TITLE_CONCEPT_MASK] = 0; // filled by caller-side concept wiring (see packEvidenceInputs)
   out[b + F.BODY_CONCEPT_MASK] = 0;
   out[b + F.FLAGS] = flags;
-  out[b + F.QUERY_COVERAGE_MILLI] = milli(input.queryCoverage);
-  out[b + F.TITLE_COVERAGE_MILLI] = milli(input.titleCoverage);
-  out[b + F.TITLE_PREFIX_QUALITY_MILLI] = milli(input.titlePrefixQuality);
-  out[b + F.BODY_LEXICAL_MILLI] = milli(input.bodyLexicalMatch);
-  out[b + F.LEXICAL_COVERAGE_MILLI] = milli(input.lexicalConceptCoverage);
+  out[b + F.QUERY_COVERAGE_MILLI] = fx(input.queryCoverage);
+  out[b + F.TITLE_COVERAGE_MILLI] = fx(input.titleCoverage);
+  out[b + F.TITLE_PREFIX_QUALITY_MILLI] = fx(input.titlePrefixQuality);
+  out[b + F.BODY_LEXICAL_MILLI] = fx(input.bodyLexicalMatch);
+  out[b + F.LEXICAL_COVERAGE_MILLI] = fx(input.lexicalConceptCoverage);
   out[b + F.BODY_PHRASE_COUNT] = input.bodyPhraseCount || 0;
   out[b + F.DIRECT_BODY_OCCURRENCE_COUNT] = input.directBodyOccurrenceCount | 0;
   out[b + F.PHRASE_ADJACENCY_Q4] = Math.round((input.phraseAdjacency || 0) * 4);
@@ -193,17 +289,23 @@ export function stampEvidenceFacts(input: GroupEvidenceInput, out: Int32Array, s
   out[b + F.CONFIGURED_CLASS] = input.configuredConceptMatch === "key-in-title" ? 2 : input.configuredConceptMatch === "form" ? 1 : 0;
   // (configuredConceptMatch false/absent ⇒ class 0, matching fvToFacts.)
   out[b + F.RELEVANCE_KIND] = input.relevanceKind === "related" ? 1 : 0;
-  out[b + F.RELATIONSHIP_STRENGTH_MILLI] = milli(input.relationshipStrength);
+  out[b + F.RELATIONSHIP_STRENGTH_MILLI] = fx(input.relationshipStrength);
   out[b + F.TITLE_TOKEN_COUNT] = input.titleTokenCount || 0;
-  out[b + F.CONTEXTUAL_PREFIX_MILLI] = milli(input.contextualPrefixQuality);
+  out[b + F.CONTEXTUAL_PREFIX_MILLI] = fx(input.contextualPrefixQuality);
   // Schema v2 score-only facts (18-23): modelled, split feature sets, scored
   // with production coefficients, excluded from the signature key.
-  out[b + F.STANDALONE_RECALL_SCORE_MILLI] = milli(input.standaloneRecallScore);
-  out[b + F.TOPICAL_RECALL_SCORE_MILLI] = milli(input.topicalRecallScore);
-  out[b + F.EQUIVALENT_RECALL_SCORE_MILLI] = milli(input.equivalentRecallScore);
-  out[b + F.CONFIGURED_FORM_EVIDENCE_MILLI] = milli(input.configuredFormEvidence);
-  out[b + F.CONFIGURED_PREFIX_RECALL_MILLI] = milli(input.configuredPrefixRecallScore);
-  out[b + F.RETRIEVAL_SCORE_MILLI] = milli(input.retrievalScore);
+  out[b + F.STANDALONE_RECALL_SCORE_MILLI] = fx(input.standaloneRecallScore);
+  out[b + F.TOPICAL_RECALL_SCORE_MILLI] = fx(input.topicalRecallScore);
+  out[b + F.EQUIVALENT_RECALL_SCORE_MILLI] = fx(input.equivalentRecallScore);
+  out[b + F.CONFIGURED_FORM_EVIDENCE_MILLI] = fx(input.configuredFormEvidence);
+  out[b + F.CONFIGURED_PREFIX_RECALL_MILLI] = fx(input.configuredPrefixRecallScore);
+  out[b + F.RETRIEVAL_SCORE_MILLI] = fx(input.retrievalScore);
+  // Facts 24-26 (Phase 4-A): production order model, computed by the
+  // production predicates themselves — never caller-asserted booleans.
+  const asFv = input as unknown as Parameters<typeof isWeakSingleTokenBodyPack>[0];
+  out[b + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] = (input.equivalentRecallBodyOccurrenceCount || 0) | 0;
+  out[b + F.WEAK_PACK_ELIGIBLE] = isWeakSingleTokenBodyPack(asFv) ? 1 : 0;
+  out[b + F.EQUIVALENT_BODY_ONLY] = isEquivalentRecallBodyOnly(asFv) ? 1 : 0;
 }
 
 /**

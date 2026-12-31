@@ -19,6 +19,7 @@
  * §5.2 ratified: DIRECT_BODY_OCCURRENCE_COUNT is ALWAYS-COMPUTED in eligible
  * classes. The uncomputed sentinel (-1) is rejected here rather than grouped.
  */
+import { throwIfAborted } from "../cancel.js";
 import { TypedHashTable } from "./hashTable.js";
 import { carveLayout, i32View, u32View, u8View } from "./layout.js";
 import { type GroupKernel, tsKernel } from "./kernel/kernel.js";
@@ -65,6 +66,7 @@ function buildQueryGroupsImpl(
   docCount: number,
   kernel: GroupKernel,
   useTyped: boolean,
+  signal?: AbortSignal,
 ): GroupTable {
   const slots = ordinals.length;
   const featureSlotRep: number[] = []; // representative candidate slot per feature set
@@ -75,11 +77,24 @@ function buildQueryGroupsImpl(
   let hashProbes: number | undefined;
 
   for (let s = 0; s < slots; s++) {
-    if ((facts[s * EVIDENCE_FACT_COUNT + F.DIRECT_BODY_OCCURRENCE_COUNT] as number) === OCCURRENCE_UNCOMPUTED) {
+    if ((s & 8191) === 0) throwIfAborted(signal);
+    const base = s * EVIDENCE_FACT_COUNT;
+    const occ = facts[base + F.DIRECT_BODY_OCCURRENCE_COUNT] as number;
+    if (occ < 0) {
+      // Any negative is rejected (Phase 4-A: producer rejects -5/1.5 at the
+      // boundary; raw-facts builders must not accept them either).
       throw new Error(
-        `uncomputed directBodyOccurrenceCount at slot ${s}: §5.2 always-computed contract ` +
+        `invalid directBodyOccurrenceCount ${occ} at slot ${s}: §5.2 always-computed contract ` +
         `(compute the count for every candidate or fail closed to a non-grouped path)`,
       );
+    }
+    if ((facts[base + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] as number) < 0) {
+      throw new Error(`invalid equivalentRecallBodyOccurrenceCount at slot ${s}: negative`);
+    }
+    const wk = facts[base + F.WEAK_PACK_ELIGIBLE] as number;
+    const eo = facts[base + F.EQUIVALENT_BODY_ONLY] as number;
+    if ((wk !== 0 && wk !== 1) || (eo !== 0 && eo !== 1)) {
+      throw new Error(`invalid order facts at slot ${s}: WEAK_PACK_ELIGIBLE/EQUIVALENT_BODY_ONLY must be 0|1`);
     }
     retrievalHashes.add(kernel.hashRetrieval(facts, s));
     const h = kernel.hashFacts(facts, s);
@@ -276,8 +291,9 @@ export function buildQueryGroups(
   ordinals: Int32Array,
   docCount: number,
   kernel: GroupKernel = tsKernel,
+  signal?: AbortSignal,
 ): GroupTable {
-  return buildQueryGroupsImpl(facts, ordinals, docCount, kernel, true);
+  return buildQueryGroupsImpl(facts, ordinals, docCount, kernel, true, signal);
 }
 
 /** Phase 1 JS Map builder, retained as benchmark baseline. Identical output. */

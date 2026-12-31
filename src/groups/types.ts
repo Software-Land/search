@@ -28,7 +28,22 @@
  */
 
 /** Number of integer facts in one evidence tuple. Fixed by contract v1. */
-export const EVIDENCE_FACT_COUNT = 24;
+export const EVIDENCE_FACT_COUNT = 27;
+
+/**
+ * Units (Phase 4-A deliberate quantization, report §13): all coverage/score/
+ * strength float facts are x10000 integers (production extraction grid is
+ * 4dp, features.ts toFixed(4)). Constant NAMES retain the historical MILLI
+ * suffix; values are now FX4DP (0..10000 for unit fractions). The producer
+ * REJECTS floats not representable on the 4dp grid (fail-closed) instead of
+ * rounding silently — kernel==production equivalence is claimed only on
+ * that grid, which is exactly where production extractors emit.
+ * Facts 24-26 (Phase 4-A, review §1c/1d) are ORDER facts, not score terms:
+ * equivalentRecallBodyOccurrenceCount (tier-3 tie-break count) and the two
+ * per-candidate eligibility predicates' outcomes. All three are excluded
+ * from signatureKey128 (production constraintSignature does not band them;
+ * morphology precedent) but INCLUDED in full-tuple feature equality.
+ */
 
 export const F = {
   /** Bitmask of query concepts evidenced in title (bit i = concept i). */
@@ -49,15 +64,15 @@ export const F = {
    * Query-constant fields (queryTokenCount band) are excluded from the per-doc
    * signature key by contract: they cannot split groups within one query. */
   FLAGS: 2,
-  /** queryCoverage x 1000 (0..1000). */
+  /** queryCoverage x10000 (0..10000). */
   QUERY_COVERAGE_MILLI: 3,
-  /** titleCoverage x 1000. */
+  /** titleCoverage x10000. */
   TITLE_COVERAGE_MILLI: 4,
-  /** titlePrefixQuality x 1000. */
+  /** titlePrefixQuality x10000. */
   TITLE_PREFIX_QUALITY_MILLI: 5,
-  /** bodyLexicalMatch x 1000. */
+  /** bodyLexicalMatch x10000. */
   BODY_LEXICAL_MILLI: 6,
-  /** lexicalConceptCoverage x 1000. */
+  /** lexicalConceptCoverage x10000. */
   LEXICAL_COVERAGE_MILLI: 7,
   /** bodyPhraseCount raw (orders within signature; banded in signature). */
   BODY_PHRASE_COUNT: 8,
@@ -85,24 +100,33 @@ export const F = {
   CONFIGURED_CLASS: 13,
   /** 0 = direct, 1 = related. Never merged across this fact. */
   RELEVANCE_KIND: 14,
-  /** relationshipStrength x 1000 (0 for directs). */
+  /** relationshipStrength x10000 (0 for directs); production signature carries the raw float — producer requires 4dp-representable values so fx is exact. */
   RELATIONSHIP_STRENGTH_MILLI: 15,
   /** titleTokenCount — signature scalar, only read when exactish. */
   TITLE_TOKEN_COUNT: 16,
-  /** contextualPrefixQuality x 1000 — signature scalar, only read when contextual. */
+  /** contextualPrefixQuality x10000 — signature scalar (raw float in production), only read when contextual. */
   CONTEXTUAL_PREFIX_MILLI: 17,
-  /** standaloneRecallScore x 1000. */
+  /** standaloneRecallScore x10000. */
   STANDALONE_RECALL_SCORE_MILLI: 18,
-  /** topicalRecallScore x 1000. */
+  /** topicalRecallScore x10000. */
   TOPICAL_RECALL_SCORE_MILLI: 19,
-  /** equivalentRecallScore x 1000. */
+  /** equivalentRecallScore x10000. */
   EQUIVALENT_RECALL_SCORE_MILLI: 20,
-  /** configuredFormEvidence x 1000. */
+  /** configuredFormEvidence x10000. */
   CONFIGURED_FORM_EVIDENCE_MILLI: 21,
-  /** configuredPrefixRecallScore x 1000. */
+  /** configuredPrefixRecallScore x10000. */
   CONFIGURED_PREFIX_RECALL_MILLI: 22,
-  /** retrievalScore x 1000. */
+  /** retrievalScore x10000. */
   RETRIEVAL_SCORE_MILLI: 23,
+  /** equivalentRecallBodyOccurrenceCount raw int >=0. ORDER-ONLY (tier-3
+   * tie-break, both-equivalent-body-only); not scored, not in signature. */
+  EQUIVALENT_RECALL_OCCURRENCE_COUNT: 24,
+  /** isWeakSingleTokenBodyPack(fv) ? 1 : 0 — per-candidate gate outcome
+   * (production pairwise tier-2). Producer computes via the production
+   * predicate; never a caller-supplied global boolean. */
+  WEAK_PACK_ELIGIBLE: 25,
+  /** isEquivalentRecallBodyOnly(fv) ? 1 : 0 — per-candidate tier-3 gate. */
+  EQUIVALENT_BODY_ONLY: 26,
 } as const;
 
 /** Named FLAGS bits (see F.FLAGS). directClass occupies bits 23-24. */

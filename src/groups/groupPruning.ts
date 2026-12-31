@@ -1,77 +1,63 @@
 /**
- * Generalized representative-proof skipping (Phase 3).
+ * Generalized representative-proof skipping (Phase 3; order model corrected
+ * Phase 4-A per independent review §1c/1d/2c).
  *
- * Phase 2 proved a weak-pack-only skip over (rejected) evidence runs. The
- * coordinator's Phase 3 ask: generalize the proof to ALL query shapes
- * (title-match, multi-token, phrase) with a correctness argument per proof
- * and fail-closed behaviour for anything unproven.
+ * P1 — Retain-first-R per signature (the general proof). Claim: under the
+ * true within-signature order, only the first R_sig members of each
+ * signature can appear in the required output prefix (first `limit`
+ * primary-eligible rows + first `relatedLimit` related rows of the global
+ * order), where R_sig is computed from the actual depth accounting
+ * (uniform-depth worst case: R_sig = min(size, deepest required rank)).
+ * Everything beyond R_sig may be skipped for materialization: output
+ * emission is a prefix of the global order and one signature contributes
+ * at most the required depth to any prefix. This is the counting argument
+ * behind production representativeDepthForOutput / per-signature depths.
  *
- * Two proof families:
+ * ORDER MODEL (corrected): the retained head is taken under the PRODUCTION
+ * pairwise comparator — rounded score desc, bodyPhraseCount desc iff BOTH
+ * candidates are weak-pack eligible (per-candidate fact 25), then
+ * equivalentRecallBodyOccurrenceCount desc iff BOTH are equivalent-body-only
+ * (facts 26/24), then ordinal asc. There is NO global weak-pack boolean:
+ * review §1d showed no single boolean reproduces production pairwise logic
+ * (16/1200 violations each way). The previous `withinOrder`/`weakPackEligible`
+ * API is retired; a proof computed under a simplified order does not
+ * transfer. The retained head is additionally intersected with the exact
+ * pairwise-sorted member list of the signature (production sorts each
+ * signature group with the pairwise comparator from ordinal-asc order).
  *
- * P1 — Retain-first-R per signature (the general proof; subsumes weak-pack).
- *   Claim: under the true within-signature order, only the first R_sig
- *   members of each signature can appear in the required output prefix
- *   (first `limit` primary-eligible rows + first `relatedLimit` related
- *   rows of the global order), where R_sig is computed from the *actual*
- *   global order (uniform-depth worst case: R_sig = min(size, uniformDepth)
- *   with uniformDepth = deepest required rank). Everything beyond R_sig in
- *   the signature may be skipped for materialization: it cannot enter the
- *   prefix because output emission is a prefix of the global order and the
- *   signature contributes at most uniformDepth rows to any prefix.
- *   This needs NO weak-pack assumption — it is a counting argument over the
- *   global order, exactly the argument behind production
- *   `representativeDepthForOutput` / per-signature depths. P1 is therefore
- *   sound for title-match, multi-token, and phrase cases alike, provided
- *   the within-order used to pick the retained head matches the ranking
- *   order (see `withinOrder` below).
+ * STRATEGY "none" (unified, production semantics): primaryEligible =
+ * (separate||none) ? !related : true — exactly representativeDepthForOutput.
+ * The proof FAILS CLOSED when related rows exist under "none" (production
+ * precondition), instead of silently reinterpreting "none" as all-primary
+ * (the old third definition, review §2c).
  *
- * P2 — Bulk-segment emission (certified depth, ranking.ts; experimental).
- *   Inside one signature, feature-set segments are totally ordered by
- *   (score, bp, ordinal). If a segment's worst member beats every competing
- *   head, the whole segment can be counted without materializing members
- *   past the required prefix. Soundness = the segment is a contiguous run
- *   of the global order. Experimental per coordinator decision (c): behind
- *   an explicit flag only, never the default.
+ * P2 — bulk-segment emission lives in ranking.ts (certified depth,
+ * experimental, explicit flag only).
  *
- * Within-order caveat (the subtle part): production compare applies the
- * bodyPhraseCount tie-break only when BOTH candidates are weak-pack
- * eligible. `withinOrder: "bp-always"` (our bucket order) is what
- * rankGroups/rankGroupsCertified use today; `withinOrder: "bp-conditional"`
- * with weakPackEligible=false orders by (score, ordinal) only. A proof
- * computed under one order does NOT transfer to the other when scores tie
- * and bodyPhraseCounts differ. `computeRetainProof` therefore takes the
- * order explicitly and fails closed (`sound: false`) when the caller cannot
- * state one. The randomized counterexample search (selftest, 300 trials)
- * asserts P1-retained sets against a brute-force member-wise oracle under
- * both orders.
- *
- * Discovery honesty: P1/P2 skip MATERIALIZATION (scoring/signature/output
- * work per skipped member), not DISCOVERY. Finding the groups still touches
- * every match once (hash insertion). Reported counters keep the three
- * quantities separate: totalMatches (discovery), groupingTouches (hash
+ * Discovery honesty: P1 skips MATERIALIZATION, not DISCOVERY. Finding the
+ * groups still touches every match once. Counters keep the three
+ * quantities separate: totalMatches (discovery), discoveryTouches (hash
  * probes ≈ matches), materializationTouches (Σ retained).
  */
+import { throwIfAborted } from "../cancel.js";
 import { forEachMember, type GroupTable } from "./queryGroups.js";
+import { ordinalOrderTables, pairwiseOrdinalCmp } from "./ranking.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 
 export type RetainStrategy = "hybrid" | "separate" | "none";
-export type WithinOrder = "bp-always" | "bp-conditional";
 
 export type RetainProofInput = {
   limit: number;
   relatedLimit: number;
   strategy?: RetainStrategy;
-  /** Required: which within-order the ranking will use. */
-  withinOrder: WithinOrder;
-  /** Required when withinOrder === "bp-conditional": pair-gate state. */
-  weakPackEligible?: boolean;
+  signal?: AbortSignal;
 };
 
 export type SignatureRetain = {
   sigId: number;
   size: number;
   related: boolean;
-  /** R_sig: members that must be retained (head of the within-order). */
+  /** R_sig: members that must be retained (head of the pairwise order). */
   retain: number;
   retainedOrdinals: number[];
   skipped: number;
@@ -96,51 +82,38 @@ export type RetainProof = {
 };
 
 function primaryEligible(related: boolean, strategy: RetainStrategy): boolean {
-  return strategy === "none" || strategy === "hybrid" || !related;
+  // Production representativeDepthForOutput: (separate||none) ? !related : true.
+  return strategy === "hybrid" || !related;
 }
 
 /**
- * Members of one signature under the stated within-order.
- * bp tie-break applies iff order is bp-always, or bp-conditional with the
- * weak-pack gate on for every compared pair (caller-asserted).
+ * Members of one signature under the production pairwise order (fact tables
+ * broadcast). Starts from ordinal-asc order and stable-sorts with the
+ * pairwise comparator, mirroring production's group.sort invocation.
  */
-export function orderMembersWithinSignature(
-  table: GroupTable,
-  sigId: number,
-  withinOrder: WithinOrder,
-  weakPackEligible: boolean,
-): number[] {
-  const useBp = withinOrder === "bp-always" || weakPackEligible;
-  type E = { ord: number; score: number; bp: number };
-  const entries: E[] = [];
+export function orderMembersWithinSignature(table: GroupTable, sigId: number): number[] {
+  const ot = ordinalOrderTables(table);
+  const entries: number[] = [];
   for (let g = 0; g < table.groupCount; g++) {
     if ((table.groupSignature[g] as number) !== sigId) continue;
-    const fid = table.groupFeatureSet[g] as number;
-    const score = table.featureScoreQ6[fid] as number;
-    const bp = table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_PHRASE_COUNT] as number;
-    forEachMember(table, g, (ord) => entries.push({ ord, score, bp }));
+    forEachMember(table, g, (ord) => entries.push(ord));
   }
-  entries.sort((x, y) =>
-    (y.score - x.score) || (useBp ? y.bp - x.bp : 0) || (x.ord - y.ord));
-  return entries.map((e) => e.ord);
+  entries.sort((a, b) => a - b);
+  entries.sort((a, b) => pairwiseOrdinalCmp(ot, a, b));
+  return entries;
 }
 
-/** Per-fact weak-pack eligibility predicate (production gate mirror):
- * direct, weak direct class, body-only/phrase-weak evidence tier. */
+/** Per-candidate weak-pack eligibility outcome (fact 25). */
 export function weakPackEligibleForFact(facts: Int32Array, slot: number): boolean {
-  const b = slot * EVIDENCE_FACT_COUNT;
-  const flags = facts[b + F.FLAGS] as number;
-  const directClass = (flags >>> 23) & 3;
-  return (facts[b + F.RELEVANCE_KIND] as number) === 0 && directClass === 1;
+  return (facts[slot * EVIDENCE_FACT_COUNT + F.WEAK_PACK_ELIGIBLE] as number) !== 0;
 }
 
 /**
  * P1 retain proof. Fail-closed (sound:false, no retained sets) when:
- * - withinOrder missing/unknown, or bp-conditional without a stated gate;
- * - negative limits; strategy unknown.
- * Soundness argument: see module header (counting over the global order;
- * R_sig = min(size, deepest required primary/related rank) is a superset of
- * what any prefix emission can draw from this signature).
+ * - related rows exist under strategy "none" (production precondition);
+ * - negative/invalid limits; unknown strategy; aborted signal propagates.
+ * R_sig = min(size, max(uniformDepth, relevant quota)) where the retained
+ * head is the first R_sig members under the production pairwise order.
  */
 export function computeRetainProof(table: GroupTable, input: RetainProofInput): RetainProof {
   const fail = (failReason: string): RetainProof => ({
@@ -149,12 +122,6 @@ export function computeRetainProof(table: GroupTable, input: RetainProofInput): 
     skippedTotal: 0, uniformDepth: 0, signatureCount: 0, perBandHeaders: 0,
   });
   const strategy = input.strategy ?? "separate";
-  if (input.withinOrder !== "bp-always" && input.withinOrder !== "bp-conditional") {
-    return fail("unstated-within-order");
-  }
-  if (input.withinOrder === "bp-conditional" && typeof input.weakPackEligible !== "boolean") {
-    return fail("unstated-weak-pack-gate");
-  }
   if (!Number.isFinite(input.limit) || !Number.isFinite(input.relatedLimit) || input.limit < 0 || input.relatedLimit < 0) {
     return fail("invalid-limits");
   }
@@ -164,15 +131,19 @@ export function computeRetainProof(table: GroupTable, input: RetainProofInput): 
   // (asserted structurally by groupRelationships.verifyRelationshipSplit).
   const bySig = new Map<number, { size: number; related: boolean }>();
   let totalMatches = 0;
+  let anyRelated = false;
   for (let g = 0; g < table.groupCount; g++) {
+    throwIfAborted(input.signal);
     const sid = table.groupSignature[g] as number;
     const fid = table.groupFeatureSet[g] as number;
     const related = (table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.RELEVANCE_KIND] as number) === 1;
+    if (related) anyRelated = true;
     const cur = bySig.get(sid) ?? { size: 0, related };
     cur.size += table.groupLength[g] as number;
     bySig.set(sid, cur);
     totalMatches += table.groupLength[g] as number;
   }
+  if (strategy === "none" && anyRelated) return fail("related-rows-under-none");
 
   // Deepest required rank: worst case every required row comes from one
   // signature. Primary depth counts primary-eligible rows; related depth
@@ -189,14 +160,21 @@ export function computeRetainProof(table: GroupTable, input: RetainProofInput): 
     needRelated > 0 ? needRelated : 0,
   );
 
-  const weakPack = input.withinOrder === "bp-conditional" ? (input.weakPackEligible as boolean) : true;
+  const ot = ordinalOrderTables(table);
   const perSignature: SignatureRetain[] = [];
   let materializationTouches = 0;
   for (const [sigId, info] of bySig) {
+    throwIfAborted(input.signal);
     const quota = info.related ? needRelated : (primaryEligible(info.related, strategy) ? needPrimary : 0);
     const retain = Math.min(info.size, Math.max(uniformDepth, quota));
-    const ordered = orderMembersWithinSignature(table, sigId, input.withinOrder, weakPack);
-    const retainedOrdinals = ordered.slice(0, retain);
+    const entries: number[] = [];
+    for (let g = 0; g < table.groupCount; g++) {
+      if ((table.groupSignature[g] as number) !== sigId) continue;
+      forEachMember(table, g, (ord) => entries.push(ord));
+    }
+    entries.sort((a, b) => a - b);
+    entries.sort((a, b) => pairwiseOrdinalCmp(ot, a, b, input.signal));
+    const retainedOrdinals = entries.slice(0, retain);
     materializationTouches += retainedOrdinals.length;
     perSignature.push({
       sigId, size: info.size, related: info.related, retain,

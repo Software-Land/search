@@ -22,3 +22,4 @@ export * from "./groupRanking.js";
 export * from "./groupIndex.js";
 export * from "./groupSession.js";
 export * from "./groupSearch.js";
+export * from "./retrievalDiscovery.js";

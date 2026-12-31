@@ -1,32 +1,51 @@
 /**
- * Group query plan (Phase 3): decides grouped vs fail-closed BEFORE any
- * grouping work, mirroring the production philosophy (evidenceDiff fail-closed
- * reasons, exactPruning ineligibility). Reasons are stable tags.
+ * Group query plan (Phase 3; corrected Phase 4-A per independent review).
+ * Decides grouped vs fail-closed BEFORE any grouping work, mirroring the
+ * production philosophy (evidenceDiff fail-closed reasons). Stable tags.
  *
  * Fail-closed when:
- * - no candidates can be required (limit and relatedLimit both 0 is fine —
- *   nothing to rank — but negative/non-finite is a caller bug: fail closed);
- * - within-order unstated (the P1 proof needs it; see groupPruning);
- * - caller reports unmodelled score terms present in the candidate set;
+ * - limit/relatedLimit negative or non-finite (caller bug);
+ * - caller attests occurrence counts are NOT always-computed;
  * - certified depth requested without the explicit flag (coordinator
  *   decision (c): experimental, uniform depth is the default);
- * - occurrence counts not always-computed (ratified contract).
+ * - unknown depth mode / strategy.
+ *
+ * Retired inputs (review §1d/2c): `withinOrder`/`weakPackEligible` (no
+ * global boolean exists — the order is pairwise per-candidate, computed
+ * from facts 25/26/24) and `unmodelledScoreTermsPresent` (score terms are
+ * modelled facts 18-23; presence is enforced per-candidate by the
+ * producer instead).
+ *
+ * P1 retain-proof gate: `retainProofEnabled` defaults to
+ * RETAIN_PROOF_DEFAULT_ENABLED. It was false while the order model was
+ * falsified by independent review; flipped TRUE after the ≥1000-trial
+ * non-vacuous production differential (selftest block 11: 1000 trials,
+ * 0 violations, 797/1000 trials with skipped>0, 12470/46334 skipped)
+ * passed against the real production ranker. An unsound proof still
+ * fails the whole run closed (GroupSession throws; groupSearchOverFacts
+ * returns fail-closed) — the proof is never advisory.
  */
-import type { RetainStrategy, WithinOrder } from "./groupPruning.js";
+import type { RetainStrategy } from "./groupPruning.js";
+
+export type { RetainStrategy } from "./groupPruning.js";
+
+/** P1 gate default. See module header; flipped after differential evidence. */
+export const RETAIN_PROOF_DEFAULT_ENABLED = true;
 
 export type GroupPlanInput = {
   limit: number;
   relatedLimit: number;
   strategy?: RetainStrategy;
-  withinOrder?: WithinOrder;
-  weakPackEligible?: boolean;
-  /** Producer saw unmodelled score terms (any candidate). */
-  unmodelledScoreTermsPresent?: boolean;
-  /** Occurrence counts computed for every candidate (ratified always). */
+  /** Occurrence counts computed for every candidate (ratified always).
+   * Explicit false fails closed. Per-candidate enforcement lives in the
+   * producer (occurrenceComputed attestation); this is a batch attestation. */
   occurrenceAlwaysComputed?: boolean;
   /** Explicit opt-in for experimental certified depth. Default false. */
   allowCertifiedDepth?: boolean;
   depthMode?: "uniform" | "certified";
+  /** Enable the P1 retain proof. Default RETAIN_PROOF_DEFAULT_ENABLED. */
+  retainProofEnabled?: boolean;
+  signal?: AbortSignal;
 };
 
 export type GroupPlan =
@@ -35,9 +54,8 @@ export type GroupPlan =
       limit: number;
       relatedLimit: number;
       strategy: RetainStrategy;
-      withinOrder: WithinOrder;
-      weakPackEligible: boolean;
       depthMode: "uniform" | "certified";
+      retainProofEnabled: boolean;
     }
   | { mode: "fail-closed"; reasons: string[] };
 
@@ -45,12 +63,9 @@ export function planGroupQuery(input: GroupPlanInput): GroupPlan {
   const reasons: string[] = [];
   if (!Number.isFinite(input.limit) || input.limit < 0) reasons.push("invalid-limit");
   if (!Number.isFinite(input.relatedLimit) || input.relatedLimit < 0) reasons.push("invalid-related-limit");
-  if (!input.withinOrder) reasons.push("unstated-within-order");
-  if (input.withinOrder === "bp-conditional" && typeof input.weakPackEligible !== "boolean") {
-    reasons.push("unstated-weak-pack-gate");
-  }
-  if (input.unmodelledScoreTermsPresent) reasons.push("unmodelled-score-terms-present");
   if (input.occurrenceAlwaysComputed === false) reasons.push("occurrence-not-always-computed");
+  const strategy = input.strategy ?? "separate";
+  if (strategy !== "hybrid" && strategy !== "separate" && strategy !== "none") reasons.push("invalid-strategy");
   const depthMode = input.depthMode ?? "uniform";
   if (depthMode === "certified" && input.allowCertifiedDepth !== true) {
     reasons.push("certified-depth-requires-explicit-flag");
@@ -61,9 +76,8 @@ export function planGroupQuery(input: GroupPlanInput): GroupPlan {
     mode: "grouped",
     limit: input.limit | 0,
     relatedLimit: input.relatedLimit | 0,
-    strategy: input.strategy ?? "separate",
-    withinOrder: input.withinOrder as WithinOrder,
-    weakPackEligible: input.weakPackEligible ?? false,
+    strategy,
     depthMode,
+    retainProofEnabled: input.retainProofEnabled ?? RETAIN_PROOF_DEFAULT_ENABLED,
   };
 }

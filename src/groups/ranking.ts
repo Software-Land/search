@@ -10,13 +10,15 @@
  * within-order, exactly as rankSparse does. Singleton signature groups
  * interleave one candidate at a time.
  *
- * Member order inside a signature group: all members sorted by
- * (scoreQ6 desc, bodyPhraseCount desc, ordinal asc). Members of one
- * feature set share score/bodyPhrase, so ordinal asc == id asc. This
- * matches compareScoreThenWeakBodyThenId for the facts carried here,
- * except the conditional weak-pack gate, which a production kernel
- * evaluates from flags (see report).
+ * Member order inside a signature group: the PRODUCTION pairwise
+ * comparator (Phase 4-A, review §1c/1d): rounded score desc, then
+ * bodyPhraseCount desc iff BOTH candidates are weak-pack eligible
+ * (per-candidate fact 25), then equivalentRecallBodyOccurrenceCount desc
+ * iff BOTH are equivalent-body-only (facts 26/24), then ordinal asc.
+ * Sorting starts from ordinal-asc member order (stable sort), mirroring
+ * production's group.sort(compareScoreThenWeakBodyThenId) invocation.
  */
+import { throwIfAborted } from "../cancel.js";
 import { collectMembers, forEachMember, memberAt, type GroupTable } from "./queryGroups.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 
@@ -41,21 +43,60 @@ function bodyPhraseOf(table: GroupTable, fid: number): number {
   return table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_PHRASE_COUNT] as number;
 }
 
-function ordinalScoreTables(table: GroupTable): { score: Int32Array; phrase: Int32Array } {
+export type OrdinalOrderTables = {
+  score: Int32Array;
+  phrase: Int32Array;
+  equivOcc: Int32Array;
+  weak: Uint8Array;
+  equivOnly: Uint8Array;
+};
+
+/** Per-ordinal order facts (group feature-set values broadcast to members). */
+export function ordinalOrderTables(table: GroupTable): OrdinalOrderTables {
   let maxOrd = table.docCount;
   for (let g = 0; g < table.groupCount; g++) {
     forEachMember(table, g, (ord) => { if (ord + 1 > maxOrd) maxOrd = ord + 1; });
   }
   const score = new Int32Array(maxOrd);
   const phrase = new Int32Array(maxOrd);
+  const equivOcc = new Int32Array(maxOrd);
+  const weak = new Uint8Array(maxOrd);
+  const equivOnly = new Uint8Array(maxOrd);
   for (let g = 0; g < table.groupCount; g++) {
+    const fid = table.groupFeatureSet[g] as number;
+    const base = fid * EVIDENCE_FACT_COUNT;
     const sc = table.featureScoreQ6[g] as number;
-    const bp = bodyPhraseOf(table, g);
+    const bp = table.featureFacts[base + F.BODY_PHRASE_COUNT] as number;
+    const eo = table.featureFacts[base + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] as number;
+    const wk = (table.featureFacts[base + F.WEAK_PACK_ELIGIBLE] as number) !== 0;
+    const eoOnly = (table.featureFacts[base + F.EQUIVALENT_BODY_ONLY] as number) !== 0;
     forEachMember(table, g, (ord) => {
-      if (ord >= 0 && ord < maxOrd) { score[ord] = sc; phrase[ord] = bp; }
+      if (ord >= 0 && ord < maxOrd) {
+        score[ord] = sc; phrase[ord] = bp; equivOcc[ord] = eo;
+        weak[ord] = wk ? 1 : 0; equivOnly[ord] = eoOnly ? 1 : 0;
+      }
     });
   }
-  return { score, phrase };
+  return { score, phrase, equivOcc, weak, equivOnly };
+}
+
+/** Production pairwise comparator over ordinals (see kernel compareWithinScore). */
+export function pairwiseOrdinalCmp(t: OrdinalOrderTables, a: number, b: number, signal?: AbortSignal): number {
+  throwIfAborted(signal);
+  const sa = t.score[a] as number;
+  const sb = t.score[b] as number;
+  if (sb !== sa) return sb - sa;
+  if (t.weak[a] === 1 && t.weak[b] === 1) {
+    const pa = t.phrase[a] as number;
+    const pb = t.phrase[b] as number;
+    if (pb !== pa) return pb - pa;
+  }
+  if (t.equivOnly[a] === 1 && t.equivOnly[b] === 1) {
+    const ea = t.equivOcc[a] as number;
+    const eb = t.equivOcc[b] as number;
+    if (eb !== ea) return eb - ea;
+  }
+  return a - b;
 }
 
 export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
@@ -66,20 +107,13 @@ export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
     if (!arr) { arr = []; bySig.set(sid, arr); }
     arr.push(g);
   }
-  const { score, phrase } = ordinalScoreTables(table);
+  const ot = ordinalOrderTables(table);
   const buckets: SigBucket[] = [];
   for (const [sigId, groups] of bySig) {
     const members: number[] = [];
     for (const g of groups) members.push(...collectMembers(table, g));
-    members.sort((a, b) => {
-      const sa = score[a] as number;
-      const sb = score[b] as number;
-      if (sb !== sa) return sb - sa;
-      const pa = phrase[a] as number;
-      const pb = phrase[b] as number;
-      if (pb !== pa) return pb - pa;
-      return a - b;
-    });
+    members.sort((a, b) => a - b); // stable base: ordinal asc (production invocation order mirror)
+    members.sort((a, b) => pairwiseOrdinalCmp(ot, a, b));
     buckets.push({ sigId, membersSorted: members, cursor: 0 });
   }
   return buckets;
@@ -140,7 +174,7 @@ export function rankGroups(
   limit: number,
 ): RankedGroupOrder {
   const buckets = buildSignatureBuckets(table);
-  const { score: scoreByOrd, phrase: phraseByOrd } = ordinalScoreTables(table);
+  const ot = ordinalOrderTables(table);
   const B = buckets.length;
   const edges: number[] = [];
   let bucketCompares = 0;
@@ -177,27 +211,20 @@ export function rankGroups(
       const bk = buckets[comp[0] as number] as SigBucket;
       return { isBlock: false, members: bk.membersSorted, cursor: 0, sigIds: [bk.sigId] };
     }
-    const all: Array<{ ord: number; score: number; bp: number }> = [];
+    const all: number[] = [];
     for (const b of comp) {
       const bk = buckets[b] as SigBucket;
-      for (const ord of bk.membersSorted) {
-        all.push({ ord, score: scoreByOrd[ord] as number, bp: phraseByOrd[ord] as number });
-      }
+      for (const ord of bk.membersSorted) all.push(ord);
     }
-    all.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
-    return { isBlock: true, members: all.map((m) => m.ord), cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
+    all.sort((a, b) => a - b);
+    all.sort((a, b) => pairwiseOrdinalCmp(ot, a, b));
+    return { isBlock: true, members: all, cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
   });
 
   const keyOrd = (s: Super): number => s.members[s.cursor] as number;
   const better = (ga: number, gb: number): boolean => {
     const a = supers[ga] as Super; const b = supers[gb] as Super;
-    const oa = keyOrd(a); const ob = keyOrd(b);
-    const sa = scoreByOrd[oa] as number; const sb = scoreByOrd[ob] as number;
-    const pa = phraseByOrd[oa] as number; const pb = phraseByOrd[ob] as number;
-    // Within-order at frontier: score desc, bodyPhrase desc, ordinal asc.
-    if (sb !== sa) return sb < sa;
-    if (pb !== pa) return pb < pa;
-    return oa < ob;
+    return pairwiseOrdinalCmp(ot, keyOrd(a), keyOrd(b)) < 0;
   };
   // Simple frontier selection (prototype): linear scan for best ready supernode.
   // Production uses a binary heap (cf. BinaryMaxHeap in rankHeap.ts).
@@ -301,6 +328,9 @@ type SegState = {
   sigId: number;
   score: number;
   bp: number;
+  equivOcc: number;
+  weak: boolean;
+  equivOnly: boolean;
   size: number;
   off: number; // members counted so far in this segment
   related: boolean;
@@ -314,14 +344,19 @@ type SupState = {
   counted: number;
 };
 
+/** Production pairwise order key (facts version of pairwiseOrdinalCmp). */
 function keyCmp(
-  aScore: number, aBp: number, aOrd: number,
-  bScore: number, bBp: number, bOrd: number,
+  aScore: number, aBp: number, aEquivOcc: number, aWeak: boolean, aEquivOnly: boolean, aOrd: number,
+  bScore: number, bBp: number, bEquivOcc: number, bWeak: boolean, bEquivOnly: boolean, bOrd: number,
 ): number {
-  // <0 iff a ranks strictly above b (score desc, bodyPhrase desc, ordinal asc)
   if (aScore !== bScore) return bScore - aScore;
-  if (aBp !== bBp) return bBp - aBp;
+  if (aWeak && bWeak && aBp !== bBp) return bBp - aBp;
+  if (aEquivOnly && bEquivOnly && aEquivOcc !== bEquivOcc) return bEquivOcc - aEquivOcc;
   return aOrd - bOrd;
+}
+
+function segKeyCmp(a: SegState, aOrd: number, b: SegState, bOrd: number): number {
+  return keyCmp(a.score, a.bp, a.equivOcc, a.weak, a.equivOnly, aOrd, b.score, b.bp, b.equivOcc, b.weak, b.equivOnly, bOrd);
 }
 
 export function rankGroupsCertified(
@@ -347,6 +382,9 @@ export function rankGroupsCertified(
     const seg: SegState = {
       gid: g, sigId, score: table.featureScoreQ6[fid] as number,
       bp: table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_PHRASE_COUNT] as number,
+      equivOcc: table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] as number,
+      weak: (table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.WEAK_PACK_ELIGIBLE] as number) !== 0,
+      equivOnly: (table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.EQUIVALENT_BODY_ONLY] as number) !== 0,
       size, off: 0, related,
     };
     let arr = segsBySig.get(sigId);
@@ -357,7 +395,6 @@ export function rankGroupsCertified(
   }
   const sigIds = [...segsBySig.keys()];
   const B = sigIds.length;
-  // (signature index map removed: unused — buckets are addressed by position in sigIds)
 
   // Bucket graph over signatures -> SCC supernodes (same as rankGroups).
   const edges: number[] = [];
@@ -385,16 +422,35 @@ export function rankGroupsCertified(
     (adjSuper[a] as number[]).push(b);
     indeg[b] = (indeg[b] as number) + 1;
   }
-  const supers: SupState[] = comps.map((comp) => {
-    const segs: SegState[] = [];
+  // Phase 4-A emission model: under the production PAIRWISE comparator,
+  // feature-set segments are NOT contiguous in sorted order (pairwise falls
+  // through to ordinal for mixed-eligibility pairs, interleaving segments).
+  // The Phase-2 segment-bulk machinery assumed a transitive (score,bp,ord)
+  // key and diverged from sorted order (22/300 internal-oracle trials).
+  // Certified therefore emits from an explicit per-supernode member list in
+  // pairwise sorted order (ordinal-asc base, stable pairwise sort — the
+  // production group.sort invocation), materializing only members inside
+  // the required prefix and counting the rest. Materialization savings are
+  // preserved; per-member counting replaces segment-bulk counting.
+  type Member = { seg: SegState; idx: number; ord: number };
+  type SupFull = { isBlock: boolean; sigIds: number[]; members: Member[]; total: number; cursor: number };
+  const supers: SupFull[] = comps.map((comp) => {
+    const members: Member[] = [];
     const memberSigs: number[] = [];
     let total = 0;
     for (const b of comp) {
       const sid = sigIds[b] as number;
       memberSigs.push(sid);
-      for (const s of segsBySig.get(sid) as SegState[]) { segs.push(s); total += s.size; }
+      for (const seg of segsBySig.get(sid) as SegState[]) {
+        total += seg.size;
+        for (let idx = 0; idx < seg.size; idx++) {
+          members.push({ seg, idx, ord: memberAt(table, seg.gid, idx) });
+        }
+      }
     }
-    return { isBlock: comp.length > 1, sigIds: memberSigs, segs, total, counted: 0 };
+    members.sort((x, y) => x.ord - y.ord);
+    members.sort((x, y) => segKeyCmp(x.seg, x.ord, y.seg, y.ord));
+    return { isBlock: comp.length > 1, sigIds: memberSigs, members, total, cursor: 0 };
   });
 
   const rows: CertifiedRow[] = [];
@@ -410,40 +466,22 @@ export function rankGroupsCertified(
     (limit === 0 || primaryEmitted >= limit || primaryEmitted >= totalPrimary) &&
     (relatedLimit === 0 || relatedEmitted >= relatedLimit || relatedEmitted >= totalRelated);
 
-  // Emit `n` members of one segment starting at its current offset.
-  // Materializes only the overlap with the required prefix.
-  const emitFromSegment = (seg: SegState, n: number): void => {
-    if (n <= 0) return;
-    const startPos = emitted;
+  // Emit one member (in sorted order). Materializes iff the member falls
+  // inside the required prefix at emission time.
+  const emitMember = (m: Member): void => {
+    const seg = m.seg;
     const eligP = primaryEligible(seg.related);
-    const needP = eligP ? Math.max(0, limit - primaryEmitted) : 0;
-    const needR = seg.related ? Math.max(0, relatedLimit - relatedEmitted) : 0;
-    const mat = Math.min(n, Math.max(needP, needR));
-    for (let i = 0; i < mat; i++) {
-      rows.push({ ordinal: memberAt(table, seg.gid, seg.off + i), rank: startPos + i + 1, related: seg.related });
+    const required =
+      (eligP && primaryEmitted < limit) || (seg.related && relatedEmitted < relatedLimit);
+    if (required) {
+      rows.push({ ordinal: m.ord, rank: emitted + 1, related: seg.related });
+      materializedPerSignature.set(seg.sigId, (materializedPerSignature.get(seg.sigId) ?? 0) + 1);
+      materializedTotal++;
     }
-    if (mat > 0) {
-      materializedPerSignature.set(seg.sigId, (materializedPerSignature.get(seg.sigId) ?? 0) + mat);
-      materializedTotal += mat;
-    }
-    countedPerSignature.set(seg.sigId, (countedPerSignature.get(seg.sigId) ?? 0) + n);
-    emitted += n;
-    if (eligP) primaryEmitted += n;
-    if (seg.related) relatedEmitted += n;
-    seg.off += n;
-  };
-
-  const segHeadOrd = (seg: SegState) => memberAt(table, seg.gid, seg.off);
-  const segWorstOrd = (seg: SegState) => memberAt(table, seg.gid, seg.size - 1);
-
-  // Best head segment inside a supernode (member-wise merge head).
-  const headSegOf = (sup: SupState): SegState | null => {
-    let best: SegState | null = null;
-    for (const seg of sup.segs) {
-      if (seg.off >= seg.size) continue;
-      if (!best || keyCmp(seg.score, seg.bp, segHeadOrd(seg), best.score, best.bp, segHeadOrd(best)) < 0) best = seg;
-    }
-    return best;
+    countedPerSignature.set(seg.sigId, (countedPerSignature.get(seg.sigId) ?? 0) + 1);
+    emitted++;
+    if (eligP) primaryEmitted++;
+    if (seg.related) relatedEmitted++;
   };
 
   const ready = new Set<number>();
@@ -460,84 +498,30 @@ export function rankGroupsCertified(
   while (!targetsMet()) {
     if (!ready.size) { exhausted = true; break; }
     if (++guard > 50_000_000) throw new Error("certified ranking did not terminate");
-    // Best ready supernode by head key; track best competing head key too.
-    // Head key of a supernode = key of its best remaining segment head
-    // (member-wise), for blocks and singletons alike (mirrors rankSparse).
-    const headKeyOf = (s: SupState): [number, number, number] => {
-      const seg = headSegOf(s) as SegState;
-      return [seg.score, seg.bp, segHeadOrd(seg)];
-    };
+    // Frontier: best head member by pairwise order (scan in ready-insertion
+    // order, mirroring production's deterministic heap key comparisons).
     let bestG = -1;
-    let bestKey: [number, number, number] | null = null;
-    let secondKey: [number, number, number] | null = null;
+    let bestM: Member | null = null;
     for (const g of ready) {
-      const k = headKeyOf(supers[g] as SupState);
-      if (!bestKey || keyCmp(k[0], k[1], k[2], bestKey[0], bestKey[1], bestKey[2]) < 0) {
-        secondKey = bestKey;
-        bestKey = k; bestG = g;
-      } else if (!secondKey || keyCmp(k[0], k[1], k[2], secondKey[0], secondKey[1], secondKey[2]) < 0) {
-        secondKey = k;
+      const sup = supers[g] as SupFull;
+      const m = sup.members[sup.cursor] as Member;
+      if (!bestM || segKeyCmp(m.seg, m.ord, bestM.seg, bestM.ord) < 0) {
+        bestM = m;
+        bestG = g;
       }
     }
-    const hasSecond = secondKey !== null;
-    const secondScore = secondKey ? secondKey[0] : 0;
-    const secondBp = secondKey ? secondKey[1] : 0;
-    const secondOrd = secondKey ? secondKey[2] : 0;
-    const sup = supers[bestG] as SupState;
+    const sup = supers[bestG] as SupFull;
     if (sup.isBlock) {
-      // Emit whole block member-wise (mirrors rankSparse block semantics).
-      type M = { seg: SegState; idx: number; ord: number };
-      const members: M[] = [];
-      for (const seg of sup.segs) for (let i = seg.off; i < seg.size; i++) members.push({ seg, idx: i, ord: memberAt(table, seg.gid, i) });
-      members.sort((x, y) => keyCmp(x.seg.score, x.seg.bp, x.ord, y.seg.score, y.seg.bp, y.ord));
-      // Group consecutive members of the same segment for emitFromSegment counting,
-      // but ranks must follow member-wise order: emit in sorted order one by one
-      // is too slow for big blocks, so emit segment runs in sorted sequence by
-      // walking sorted members and calling emitFromSegment per maximal run.
-      let i = 0;
-      while (i < members.length) {
-        const m = members[i] as M;
-        let j = i + 1;
-        // Only contiguous idx runs of the same segment can bulk-emit.
-        while (j < members.length && (members[j] as M).seg === m.seg && (members[j] as M).idx === m.idx + (j - i)) j++;
-        emitFromSegment(m.seg, j - i);
-        i = j;
-        if (targetsMet() && (members[i] as M | undefined)) {
-          // Block semantics: once started, the block is emitted whole for
-          // counting purposes; continue counting without materializing.
-          // (emitFromSegment already materializes only prefix overlap.)
-        }
+      // Cycle blocks emit whole (production rankSparse block semantics).
+      while (sup.cursor < sup.members.length) {
+        emitMember(sup.members[sup.cursor] as Member);
+        sup.cursor++;
       }
-      sup.counted = sup.total;
-      ready.delete(bestG);
-      unlock(bestG);
-      continue;
-    }
-    // Singleton supernode: bulk-emit head segment if its worst member beats
-    // both the competing head and (trivially, single-bucket) other segments.
-    const seg = headSegOf(sup) as SegState;
-    const remaining = seg.size - seg.off;
-    // Bulk whole-segment emission is sound only if the segment's worst
-    // member beats every competing head: other ready supernodes AND other
-    // segments of this supernode (member-wise order inside the bucket).
-    let otherKey: [number, number, number] | null = null;
-    for (const s2 of sup.segs) {
-      if (s2 === seg || s2.off >= s2.size) continue;
-      const k: [number, number, number] = [s2.score, s2.bp, segHeadOrd(s2)];
-      if (!otherKey || keyCmp(k[0], k[1], k[2], otherKey[0], otherKey[1], otherKey[2]) < 0) otherKey = k;
-    }
-    const worst = (sc: number, bp: number, ord: number) => ({ sc, bp, ord });
-    const w = worst(seg.score, seg.bp, segWorstOrd(seg));
-    let emitN: number;
-    if ((!hasSecond || keyCmp(w.sc, w.bp, w.ord, secondScore, secondBp, secondOrd) < 0) &&
-        (!otherKey || keyCmp(w.sc, w.bp, w.ord, otherKey[0], otherKey[1], otherKey[2]) < 0)) {
-      emitN = remaining;
     } else {
-      emitN = 1; // tie/interleave zone: member-by-member frontier
+      emitMember(sup.members[sup.cursor] as Member);
+      sup.cursor++;
     }
-    emitFromSegment(seg, emitN);
-    sup.counted += emitN;
-    if (sup.counted >= sup.total) {
+    if (sup.cursor >= sup.members.length) {
       ready.delete(bestG);
       unlock(bestG);
     }
@@ -567,11 +551,11 @@ export function rankGroupsCertified(
 
 /** Per-signature exact depth from a planned global order (relevance per position). */
 /**
- * `strategy` mirrors production depth accounting: "separate" (default) counts
- * only non-related rows toward primary; "hybrid" also counts related rows
- * toward primary; "none" counts every row toward `limit`. (Merged form:
- * autofix made hybrid unconditional, which breaks separate-strategy engines;
- * explicit strategy restores both semantics.)
+ * `strategy` mirrors production representativeDepthForOutput accounting
+ * (Phase 4-A unified, review §2c): primaryEligible = (separate || none)
+ * ? !related : true. Production "none" is separate-like (its precondition
+ * is that no related rows exist); callers must fail closed under "none"
+ * when related rows are present rather than reinterpreting the strategy.
  */
 export function perSignatureDepths(
   orderSigIds: Int32Array, limit: number, relatedLimit: number, isRelated: Uint8Array,
@@ -581,7 +565,7 @@ export function perSignatureDepths(
   let prim = 0, rel = 0;
   for (let i = 0; i < orderSigIds.length; i++) {
     const related = isRelated[i] === 1;
-    const primaryEligible = strategy === "none" || strategy === "hybrid" || !related;
+    const primaryEligible = strategy === "hybrid" || !related;
     if (primaryEligible && prim < limit) { prim++; required.add(i); }
     if (related && rel < relatedLimit) { rel++; required.add(i); }
     if (prim >= limit && rel >= relatedLimit) break;
