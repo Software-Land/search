@@ -1152,6 +1152,8 @@ export class SearchEngine {
         representativeStats: {
           exact: true,
           requestedDepth: grouped.uniformDepth,
+          outputDepth: grouped.uniformDepth,
+          plannedFullRanking: false,
           examined,
           signatures: table.signatureCount,
           retained: ranked.length,
@@ -1169,6 +1171,8 @@ export class SearchEngine {
       representativeStats: {
         exact: true,
         requestedDepth: grouped.certified.uniformDepth,
+        outputDepth: grouped.certified.uniformDepth,
+        plannedFullRanking: false,
         examined,
         signatures: grouped.certified.signatureCount,
         retained: grouped.certified.materializedTotal,

@@ -699,6 +699,7 @@ describe("in-flight task cancellation", () => {
     expect(engine._rankingEvidencePool.memory().activeSessions).toBe(0);
 
     const originalRank = engine._rankPackedFeatured;
+    const originalGroupRank = engine._rankGroupedFeaturedAsync;
     let release = () => {};
     let entered = false;
     const hold = new Promise((resolve) => {
@@ -706,6 +707,15 @@ describe("in-flight task cancellation", () => {
     });
     engine._rankPackedFeatured = function rankForTest(...args) {
       return Promise.resolve(originalRank.apply(this, args)).then((ranked) => {
+        entered = true;
+        return hold.then(() => ranked);
+      });
+    };
+    // Workstream K: with group ranking enabled the async packed path ranks
+    // via _rankGroupedFeaturedAsync (falling back to _rankPackedFeatured on
+    // producer ineligibility) — hold either seam at the same boundary.
+    engine._rankGroupedFeaturedAsync = function groupRankForTest(...args) {
+      return Promise.resolve(originalGroupRank.apply(this, args)).then((ranked) => {
         entered = true;
         return hold.then(() => ranked);
       });
@@ -726,6 +736,7 @@ describe("in-flight task cancellation", () => {
     } finally {
       release();
       engine._rankPackedFeatured = originalRank;
+      engine._rankGroupedFeaturedAsync = originalGroupRank;
     }
 
     const again = await engine.searchAsync("zephyrbeacon");
