@@ -1,8 +1,9 @@
 /**
  * Standalone runner for the correctness-oracle harness.
  *
- * The repo jest.config.cjs testMatch only covers test/**, so this
- * harness (tests/**) is run with an explicit --testMatch override:
+ * jest.config.cjs testMatch includes tests/differential, so plain jest
+ * discovers this harness directly (npx jest tests/differential).
+ * This runner scopes jest to the harness suites:
  *
  *   npm run build && npm run build:oracles
  *   node tests/differential/run.mjs              # all suites, smoke sizes
@@ -29,13 +30,11 @@ const volume = args.includes("--volume");
 const pattern = args.find((a) => !a.startsWith("--"));
 
 const jestBin = path.join(root, "node_modules", "jest", "bin", "jest.js");
-const jestArgs = [
-  "--experimental-vm-modules",
-  jestBin,
-  "--testMatch",
-  "<rootDir>/tests/differential/*.test.js",
-];
-if (pattern) jestArgs.push("--testPathPattern", pattern === "search" ? "search-equivalence" : pattern);
+const jestArgs = ["--experimental-vm-modules", jestBin];
+jestArgs.push(
+  "--testPathPattern",
+  pattern ? `tests/differential/${pattern === "search" ? "search-equivalence" : pattern}` : "tests/differential",
+);
 
 try {
   execFileSync(process.execPath, jestArgs, {

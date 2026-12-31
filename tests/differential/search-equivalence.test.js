@@ -8,7 +8,7 @@
  * remains the single source of frozen truth.
  *
  * Prerequisites: npm run build && npm run build:oracles
- * Run: node tests/differential/run.mjs search  (or jest --testMatch)
+ * Run: node tests/differential/run.mjs search  (or plain jest on this file)
  */
 import { SearchEngine, morphology } from "../../dist/index.js";
 import { compileConfiguredConceptPlugin } from "../../dist/relationships/configuredConcepts.js";
