@@ -487,6 +487,7 @@ async function profilePhase3(): Promise<AnyRec> {
       const producerMs = performance.now() - tProd;
       const tStamp = performance.now();
       let facts: Int32Array;
+      let stampFailures = 0;
       try {
         facts = packEvidenceInputs(evidences.map((e, i) => ({ ...e, directBodyOccurrenceCount: e.directBodyOccurrenceCount ?? -1 })), masks);
       } catch {
@@ -496,18 +497,27 @@ async function profilePhase3(): Promise<AnyRec> {
         facts = new Int32Array(evidences.length * EVIDENCE_FACT_COUNT);
         const { stampEvidenceFacts } = await import("./groupEvidence.js");
         evidences.forEach((e, i) => {
-          try { stampEvidenceFacts(e, facts, i); } catch { /* left zeroed; counted below */ }
+          try { stampEvidenceFacts(e, facts, i); } catch { stampFailures++; }
           facts[i * EVIDENCE_FACT_COUNT + F.TITLE_CONCEPT_MASK] = masks[i]?.[0] ?? 0;
           facts[i * EVIDENCE_FACT_COUNT + F.BODY_CONCEPT_MASK] = masks[i]?.[1] ?? 0;
         });
       }
       const stampMs = performance.now() - tStamp;
+      const matches = hits.length;
+      // Phase 4-A (review §6): never build groups over zero-filled facts.
+      // Any failed stamp records an error row and skips the query entirely.
+      if (stampFailures > 0) {
+        rows.push({
+          query, matches, eligible, eligiblePackedLane, ineligible: matches - eligible,
+          ineligibleReasons, stampFailures, stampMsPerHit: matches ? Number((stampMs / matches).toFixed(5)) : 0,
+          error: "producer-ineligible-batch: no groups built over defaulted facts",
+        });
+        continue;
+      }
       const ordArr = Int32Array.from(ordinals);
       const buildSamples = medianOfSamples(() => { buildQueryGroups(facts, ordArr, n); }, 3, 1);
       const table = buildQueryGroups(facts, ordArr, n);
-      const proofHybrid = computeRetainProof(table, { limit: 10, relatedLimit: 5, strategy: "hybrid", withinOrder: "bp-always" });
-      const proofCond = computeRetainProof(table, { limit: 10, relatedLimit: 5, strategy: "hybrid", withinOrder: "bp-conditional", weakPackEligible: true });
-      const matches = hits.length;
+      const proofP1 = computeRetainProof(table, { limit: 10, relatedLimit: 5, strategy: "hybrid" });
       rows.push({
         query,
         matches,
@@ -525,16 +535,12 @@ async function profilePhase3(): Promise<AnyRec> {
         signatures: table.signatureCount,
         retrievalGroups: table.stats.retrievalGroups,
         scoreAvoidedPct: matches ? Number((100 * table.stats.scoreComputationsAvoided / matches).toFixed(2)) : 0,
-        proofHybridBpAlways: proofHybrid.sound ? {
-          materializationTouches: proofHybrid.materializationTouches,
-          skipped: proofHybrid.skippedTotal,
-          uniformDepth: proofHybrid.uniformDepth,
-          perBandTouches: proofHybrid.materializationTouches + proofHybrid.perBandHeaders,
-        } : { sound: false, failReason: proofHybrid.failReason },
-        proofHybridBpConditionalWeak: proofCond.sound ? {
-          materializationTouches: proofCond.materializationTouches,
-          skipped: proofCond.skippedTotal,
-        } : { sound: false, failReason: proofCond.failReason },
+        proofP1: proofP1.sound ? {
+          materializationTouches: proofP1.materializationTouches,
+          skipped: proofP1.skippedTotal,
+          uniformDepth: proofP1.uniformDepth,
+          perBandTouches: proofP1.materializationTouches + proofP1.perBandHeaders,
+        } : { sound: false, failReason: proofP1.failReason },
         extrapolate1M: {
           method: "matches x10 (DF stationarity 25k->100k); signatures saturated-assumed constant (banded fact space); retained <= signatures x uniformDepth(10)",
           matches: matches * 10,
@@ -546,6 +552,176 @@ async function profilePhase3(): Promise<AnyRec> {
   }
   return { sizes, config: "top-10 + related-5, hybrid, typed builder, producer-stamped facts" };
 }
+
+/**
+ * Phase 4-C bitmap discovery profile (report §13): real mixed corpus,
+ * literal-token block summaries (title/body tokenized lowercase; production
+ * title tokens are non-stop analyzed tokens — approximation documented),
+ * dense vs sparse discovery timing, bound violations vs real
+ * extractFeatures+scoreFeatures (packed lane: retrievalScore zeroed),
+ * measured sparse/dense crossover, 1M extrapolation.
+ */
+async function profilePhase4(): Promise<AnyRec> {
+  const { scoreFeatures } = await import("../ranking/rank.js");
+  const {
+    buildBlockDiscovery, boundFactsForBlock, discoverBlocks, sparseEntryEstimate, BLOCK_SIZE,
+  } = await import("./retrievalDiscovery.js");
+  const tokenize = (s: string): string[] => s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const queries = ["network", "search index", "tls", "virtual private network", "searching"];
+  const sizes: AnyRec = {};
+  const crossoverPoints: Array<{ dfFraction: number; denseMs: number; sparseMs: number }> = [];
+  for (const n of [25000, 100000]) {
+    const docs = mixedCorpus(n);
+    const tBuild0 = performance.now();
+    const discoveryDocs = docs.map((d, i) => ({
+      ordinal: i,
+      titleTokens: tokenize(String(d.title ?? "")),
+      bodyTokens: tokenize(String(d.body ?? "")),
+      related: false,
+    }));
+    const discoveryIndex = buildBlockDiscovery(discoveryDocs);
+    const buildMs = performance.now() - tBuild0;
+    const plugins = [morphology(), compileConfiguredConceptPlugin({ configuredConcepts: [{ key: "tls", aliases: [["transport", "layer", "security"]] }, { key: "ide", aliases: [["integrated", "development", "environment"]] }] })];
+    const lexical = compileLexicalIndex(docs as never, { schema: SCHEMA, plugins });
+    const engine = SearchEngine.create({ schema: SCHEMA, plugins, lexicalIndex: lexical, retriever: "indexed" });
+    await engine.index(docs as never);
+    const eng = engine as unknown as AnyRec;
+    const index = eng._index as any;
+    const rows: AnyRec[] = [];
+    for (const query of queries) {
+      const q = eng._prepareQuery(query, {}) as any;
+      const hits = eng.retriever.retrieve(q, index, { candidateLimit: 10_000_000 }) as any[];
+      const terms = tokenize(query);
+      const isTls = query === "tls";
+      const assumptions = {
+        completeLiterals: true,
+        noConfiguredConcepts: !isTls,
+        noVersionTokens: true,
+        noShortLiteral: terms.every((t) => t.length >= 3),
+      };
+      // Threshold: score floor of top-10 primary hits (packed lane).
+      const scoredHits = hits.map((h) => {
+        const fv = extractFeatures(q, h.document, { retrievalScore: 0, relationship: h.relationship ?? null });
+        return { ord: h.documentOrdinal ?? -1, score: Number(scoreFeatures({ ...fv, retrievalScore: 0 }).toFixed(6)), related: fv.relevanceKind === "related" };
+      }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
+      const topPrimary = scoredHits.filter((x) => !x.related).slice(0, 10);
+      const thresholdQ6 = topPrimary.length ? Math.round((topPrimary[topPrimary.length - 1] as { score: number }).score * 1e6) : 0;
+      const relatedNeeded = scoredHits.some((x) => x.related);
+      // Dense path timing (median of 5 after warmup).
+      let denseRes: AnyRec = null as unknown as AnyRec;
+      const denseSamples: number[] = [];
+      for (let r = 0; r < 7; r++) {
+        const t0 = performance.now();
+        denseRes = discoverBlocks(discoveryIndex, terms, { thresholdScoreQ6: thresholdQ6, relatedNeeded, assumptions }) as unknown as AnyRec;
+        if (r >= 2) denseSamples.push(performance.now() - t0);
+      }
+      const denseMs = p50(denseSamples);
+      // Sparse path: union postings -> touched blocks (timed).
+      const sparseEst = sparseEntryEstimate(discoveryIndex, terms);
+      const sparseWalk = () => {
+        const blocks = new Set<number>();
+        for (const term of terms) {
+          const td = discoveryIndex.terms.get(term);
+          if (!td) continue;
+          for (const ord of td.postings) blocks.add(Math.floor(ord / BLOCK_SIZE));
+        }
+        return blocks.size;
+      };
+      const sparseSamples: number[] = [];
+      let sparseBlocks = 0;
+      for (let r = 0; r < 7; r++) {
+        const t0 = performance.now();
+        sparseBlocks = sparseWalk();
+        if (r >= 2) sparseSamples.push(performance.now() - t0);
+      }
+      const sparseMs = p50(sparseSamples);
+      const dfFraction = sparseEst.postingsRead / n;
+      crossoverPoints.push({ dfFraction, denseMs, sparseMs });
+      // Bound violations vs production on sampled docs in skipped blocks.
+      let boundViolations = 0;
+      let boundChecked = 0;
+      let firstViolation: AnyRec | null = null;
+      if (denseRes.mode === "dense") {
+        const skipped = new Set<number>();
+        const cand = new Set<number>(denseRes.candidateBlocks as unknown as Iterable<number>);
+        for (let b = 0; b < discoveryIndex.blockCount; b++) if (!cand.has(b)) skipped.add(b);
+        outer: for (const b of skipped) {
+          const bound = boundFactsForBlock(discoveryIndex, terms, b, assumptions);
+          if (!bound) continue;
+          for (const term of terms) {
+            const td = discoveryIndex.terms.get(term);
+            if (!td) continue;
+            for (const ord of td.postings) {
+              if (Math.floor(ord / BLOCK_SIZE) !== b) continue;
+              const doc = (index.documents as any[])[ord];
+              if (!doc) continue;
+              const fv = extractFeatures(q, doc, { retrievalScore: 0, relationship: null });
+              const prodQ6 = Math.round(Number(scoreFeatures({ ...fv, retrievalScore: 0 }).toFixed(6)) * 1e6);
+              boundChecked++;
+              if (bound.scoreQ6 < prodQ6) {
+                boundViolations++;
+                if (!firstViolation) {
+                  firstViolation = {
+                    ordinal: ord, boundQ6: bound.scoreQ6, prodQ6,
+                    bound: { qc: bound.facts[F.QUERY_COVERAGE_MILLI], tc: bound.facts[F.TITLE_COVERAGE_MILLI], pq: bound.facts[F.TITLE_PREFIX_QUALITY_MILLI], bodyLex: bound.facts[F.BODY_LEXICAL_MILLI], lexCov: bound.facts[F.LEXICAL_COVERAGE_MILLI], flags: bound.facts[F.FLAGS], bp: bound.facts[F.BODY_PHRASE_COUNT], occ: bound.facts[F.DIRECT_BODY_OCCURRENCE_COUNT] },
+                    prod: { qc: fv.queryCoverage, tc: fv.titleCoverage, pq: fv.titlePrefixQuality, bodyLex: fv.bodyLexicalMatch, lexCov: fv.lexicalConceptCoverage, bp: fv.bodyPhraseCount, occ: fv.directBodyOccurrenceCount },
+                  };
+                }
+              }
+              if (boundChecked >= 300) break outer;
+            }
+          }
+        }
+      }
+      rows.push({
+        query, terms, mode: denseRes.mode, failReason: denseRes.failReason ?? null,
+        thresholdQ6, matchesApprox: hits.length,
+        blocksTotal: discoveryIndex.blockCount,
+        candidateBlocks: (denseRes.candidateBlocks as unknown[]).length,
+        skippedBlocks: denseRes.skippedBlocks,
+        wordsProcessed: denseRes.wordsProcessed,
+        entriesEnumerated: denseRes.entriesEnumerated,
+        postingsRead: sparseEst.postingsRead,
+        dfFraction: Number(dfFraction.toFixed(5)),
+        denseMs: Number(denseMs.toFixed(3)), sparseMs: Number(sparseMs.toFixed(3)),
+        sparseBlocksTouched: sparseBlocks,
+        boundViolations, boundChecked, firstViolation,
+      });
+    }
+    sizes[String(n)] = { buildMs: Number(buildMs.toFixed(1)), indexBytes: discoveryIndex.bytesUsed, rows };
+  }
+  // Measured crossover: largest dfFraction where sparse was faster, smallest
+  // where dense was faster.
+  const sparseFaster = crossoverPoints.filter((p) => p.sparseMs < p.denseMs).map((p) => p.dfFraction);
+  const denseFaster = crossoverPoints.filter((p) => p.denseMs <= p.sparseMs).map((p) => p.dfFraction);
+  const crossover = {
+    maxDfSparseFaster: sparseFaster.length ? Math.max(...sparseFaster) : null,
+    minDfDenseFaster: denseFaster.length ? Math.min(...denseFaster) : null,
+    points: crossoverPoints,
+  };
+  // 1M extrapolation (stationarity): blocks and words scale by docs; per-word
+  // dense cost constant; entries scale by DF.
+  const extrapolate1M = rows1m();
+  function rows1m(): AnyRec {
+    const out: AnyRec = {};
+    for (const sizeKey of Object.keys(sizes)) {
+      const n = Number(sizeKey);
+      const factor = 1_000_000 / n;
+      const wordsAt = (docs: number) => Math.ceil(docs / BLOCK_SIZE / 32);
+      out[sizeKey] = (sizes[sizeKey].rows as AnyRec[]).map((r) => ({
+        query: r.query,
+        wordsAt1M: wordsAt(1_000_000) * (r.terms as unknown[]).length,
+        denseMsAt1M: Number((r.denseMs * (wordsAt(1_000_000) / Math.max(1, wordsAt(n)))).toFixed(2)),
+        sparseMsAt1M: Number((r.sparseMs * factor).toFixed(2)),
+        entriesAt1M: Math.round((r.entriesEnumerated as number) * factor),
+        postingsAt1M: Math.round((r.postingsRead as number) * factor),
+      }));
+    }
+    return out;
+  }
+  return { sizes, crossover, extrapolate1M, config: "literal-token block summaries; threshold=top10 primary floor; tls configured -> fail-closed expected" };
+}
+
 
 export async function runProfile(): Promise<AnyRec> {
   const iterations = Number(argVal("iterations", "15"));
@@ -559,6 +735,10 @@ export async function runProfile(): Promise<AnyRec> {
     report.phase3 = await profilePhase3();
     return report;
   }
+  if (hasFlag("phase4-only")) {
+    report.phase4 = await profilePhase4();
+    return report;
+  }
   if (!hasFlag("synthetic-only")) {
     for (const n of sizes) report.sizes[n] = await profileSize(n, iterations);
   }
@@ -570,6 +750,8 @@ export async function runProfile(): Promise<AnyRec> {
   return report;
 }
 
-if (proc && proc.argv.some((a) => a.includes("profile"))) {
+if (proc && proc.argv.some((a) => a.includes("profile")) && !proc.argv.includes("--selftest")) {
   runProfile().then((r) => cons.log(JSON.stringify(r, null, 2))).catch((e) => { cons.error(e); throw e; });
+} else if (proc && proc.argv.includes("--selftest")) {
+  cons.log(JSON.stringify({ selftest: runSelfTest() }, null, 2));
 }
