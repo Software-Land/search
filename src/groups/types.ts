@@ -28,7 +28,7 @@
  */
 
 /** Number of integer facts in one evidence tuple. Fixed by contract v1. */
-export const EVIDENCE_FACT_COUNT = 18;
+export const EVIDENCE_FACT_COUNT = 24;
 
 export const F = {
   /** Bitmask of query concepts evidenced in title (bit i = concept i). */
@@ -72,10 +72,12 @@ export const F = {
   DIRECT_BODY_OCCURRENCE_COUNT: 9,
   /** phraseAdjacency x 4 (0, 2, 4 for 0, 0.5, 1). */
   PHRASE_ADJACENCY_Q4: 10,
-  /** min(typoDistance, 2) + typoTier*1000. Tier: 0 none/repair, 1 typo
+  /** min(typoDistance, 2) * 10 + typoTier*1000. Tier: 0 none/repair, 1 typo
    * detected-correction, 2 adjacent transposition. Decoder:
-   * packed % 1000 = capped distance units (score term), Math.floor(packed
-   * /1000) = tier (equality only, never scored). */
+   * Math.floor((packed % 1000) / 10) = capped distance units (score term),
+   * Math.floor(packed / 1000) = tier (equality only, never scored).
+   * (Merged form adopts the *10 packing the original comment specified;
+   * the kernel decoder and both producers/adapters use it.) */
   TYPO_PACKED: 11,
   /** version band: 0 none, 1 weak (compact-weak/dotted-weak), 2 dotted/compact-dotted. */
   VERSION_BAND: 12,
@@ -89,6 +91,18 @@ export const F = {
   TITLE_TOKEN_COUNT: 16,
   /** contextualPrefixQuality x 1000 — signature scalar, only read when contextual. */
   CONTEXTUAL_PREFIX_MILLI: 17,
+  /** standaloneRecallScore x 1000. */
+  STANDALONE_RECALL_SCORE_MILLI: 18,
+  /** topicalRecallScore x 1000. */
+  TOPICAL_RECALL_SCORE_MILLI: 19,
+  /** equivalentRecallScore x 1000. */
+  EQUIVALENT_RECALL_SCORE_MILLI: 20,
+  /** configuredFormEvidence x 1000. */
+  CONFIGURED_FORM_EVIDENCE_MILLI: 21,
+  /** configuredPrefixRecallScore x 1000. */
+  CONFIGURED_PREFIX_RECALL_MILLI: 22,
+  /** retrievalScore x 1000. */
+  RETRIEVAL_SCORE_MILLI: 23,
 } as const;
 
 /** Named FLAGS bits (see F.FLAGS). directClass occupies bits 23-24. */

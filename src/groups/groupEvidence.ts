@@ -18,12 +18,15 @@
  *    instead of grouping on a conflated 0. `extractFeatures` computes it for
  *    every candidate (features.ts finishFeatures), so the contract is
  *    satisfiable on the real path.
- * 3. Fail-closed eligibility: score terms the 18-fact kernel does not model
- *    (standalone/topical/equivalent recall scores, configured prefix recall
- *    score, configuredFormEvidence occupancy, BM25 retrievalScore) must be
- *    zero, otherwise the candidate is ineligible for grouping and the caller
- *    must fall back to the non-grouped path. `producerEligibility` reports
- *    reasons without throwing; `stampEvidenceFacts` throws.
+ * 3. Score terms beyond the original 18 facts (recall scores,
+ *    configuredFormEvidence, configuredPrefixRecallScore, retrievalScore)
+ *    are MODELLED as score-only facts 18-23 (schema v2, merged from the
+ *    Bugbot autofix): they split feature sets and enter the score with
+ *    production coefficients, but not the signature key (morphology
+ *    precedent). `producerEligibility` stays fail-closed for uncomputed
+ *    occurrence / invalid class / tier; `stampEvidenceFacts` throws.
+ *    NOTE: 18->24 exceeds ratified schema v1 — flagged for coordinator
+ *    ratification (§11.5); sound under either schema (full-tuple equality).
  *
  * No SearchEngine wiring here (workstream K). This module imports production
  * `classifyDirect` — the one sanctioned cross-boundary dependency — so the
@@ -86,7 +89,7 @@ export type GroupEvidenceInput = {
   contextualPrefixQuality?: number;
   /** Stamped class; derived via classifyDirect when absent. */
   directClass?: DirectClassName;
-  // Unmodelled score terms (must be zero for eligibility):
+  // Score-only modelled terms (facts 18-23, schema v2):
   standaloneRecallScore?: number;
   topicalRecallScore?: number;
   equivalentRecallScore?: number;
@@ -119,20 +122,10 @@ export function stampDirectClass(input: GroupEvidenceInput): DirectClassName {
   return classifyDirect(input);
 }
 
-const UNMODELLED_SCORE_TERMS = [
-  "standaloneRecallScore",
-  "topicalRecallScore",
-  "equivalentRecallScore",
-  "configuredPrefixRecallScore",
-  "configuredFormEvidence",
-  "retrievalScore",
-] as const;
-
 /**
  * Non-throwing eligibility check. Reasons are stable machine-readable tags.
- * Note configuredFormEvidence: the kernel models the discrete
- * configuredConceptMatch==="form" class (flat 1.2), not the continuous
- * occupancy value, so any nonzero occupancy fails closed here.
+ * Score terms are modelled (facts 18-23) so they no longer block eligibility;
+ * they DO split feature sets, which is the sound behaviour.
  */
 export function producerEligibility(input: GroupEvidenceInput): { eligible: boolean; reasons: string[] } {
   const reasons: string[] = [];
@@ -142,10 +135,6 @@ export function producerEligibility(input: GroupEvidenceInput): { eligible: bool
   }
   if (input.directClass !== undefined && !(DIRECT_CLASS_NAMES as readonly string[]).includes(input.directClass)) {
     reasons.push("invalid-direct-class");
-  }
-  for (const term of UNMODELLED_SCORE_TERMS) {
-    const v = input[term];
-    if (typeof v === "number" && v !== 0) reasons.push(`unmodelled-score-term:${term}`);
   }
   if (input.typoTier !== undefined && input.typoTier !== 0 && input.typoTier !== 1 && input.typoTier !== 2) {
     reasons.push("invalid-typo-tier");
@@ -199,7 +188,7 @@ export function stampEvidenceFacts(input: GroupEvidenceInput, out: Int32Array, s
   out[b + F.BODY_PHRASE_COUNT] = input.bodyPhraseCount || 0;
   out[b + F.DIRECT_BODY_OCCURRENCE_COUNT] = input.directBodyOccurrenceCount | 0;
   out[b + F.PHRASE_ADJACENCY_Q4] = Math.round((input.phraseAdjacency || 0) * 4);
-  out[b + F.TYPO_PACKED] = Math.min(Math.round(input.typoDistance || 0), 2) + (input.typoTier || 0) * 1000;
+  out[b + F.TYPO_PACKED] = Math.min(Math.round(input.typoDistance || 0), 2) * 10 + (input.typoTier || 0) * 1000;
   out[b + F.VERSION_BAND] = input.versionMatch === "dotted" || input.versionMatch === "compact-dotted" ? 2 : input.versionMatch ? 1 : 0;
   out[b + F.CONFIGURED_CLASS] = input.configuredConceptMatch === "key-in-title" ? 2 : input.configuredConceptMatch === "form" ? 1 : 0;
   // (configuredConceptMatch false/absent ⇒ class 0, matching fvToFacts.)
@@ -207,6 +196,14 @@ export function stampEvidenceFacts(input: GroupEvidenceInput, out: Int32Array, s
   out[b + F.RELATIONSHIP_STRENGTH_MILLI] = milli(input.relationshipStrength);
   out[b + F.TITLE_TOKEN_COUNT] = input.titleTokenCount || 0;
   out[b + F.CONTEXTUAL_PREFIX_MILLI] = milli(input.contextualPrefixQuality);
+  // Schema v2 score-only facts (18-23): modelled, split feature sets, scored
+  // with production coefficients, excluded from the signature key.
+  out[b + F.STANDALONE_RECALL_SCORE_MILLI] = milli(input.standaloneRecallScore);
+  out[b + F.TOPICAL_RECALL_SCORE_MILLI] = milli(input.topicalRecallScore);
+  out[b + F.EQUIVALENT_RECALL_SCORE_MILLI] = milli(input.equivalentRecallScore);
+  out[b + F.CONFIGURED_FORM_EVIDENCE_MILLI] = milli(input.configuredFormEvidence);
+  out[b + F.CONFIGURED_PREFIX_RECALL_MILLI] = milli(input.configuredPrefixRecallScore);
+  out[b + F.RETRIEVAL_SCORE_MILLI] = milli(input.retrievalScore);
 }
 
 /**

@@ -10,12 +10,12 @@
  * within-order, exactly as rankSparse does. Singleton signature groups
  * interleave one candidate at a time.
  *
- * Member order inside a signature group: feature sets sorted by
- * (scoreQ6 desc, bodyPhraseCount desc, minOrdinal asc), members ascending
- * by ordinal inside a feature set (all members share score/bodyPhrase, so
- * ordinal asc == id asc). This matches compareScoreThenWeakBodyThenId for
- * the facts carried here, except the conditional weak-pack gate, which a
- * production kernel evaluates from flags (see report).
+ * Member order inside a signature group: all members sorted by
+ * (scoreQ6 desc, bodyPhraseCount desc, ordinal asc). Members of one
+ * feature set share score/bodyPhrase, so ordinal asc == id asc. This
+ * matches compareScoreThenWeakBodyThenId for the facts carried here,
+ * except the conditional weak-pack gate, which a production kernel
+ * evaluates from flags (see report).
  */
 import { collectMembers, forEachMember, memberAt, type GroupTable } from "./queryGroups.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
@@ -34,13 +34,28 @@ export type RankedGroupOrder = {
 type SigBucket = {
   sigId: number;
   membersSorted: number[]; // ordinals in within-order
-  memberScore: number[]; // aligned with membersSorted (per-member feature-set score)
-  memberBp: number[]; // aligned bodyPhraseCount per member
   cursor: number;
 };
 
 function bodyPhraseOf(table: GroupTable, fid: number): number {
   return table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_PHRASE_COUNT] as number;
+}
+
+function ordinalScoreTables(table: GroupTable): { score: Int32Array; phrase: Int32Array } {
+  let maxOrd = table.docCount;
+  for (let g = 0; g < table.groupCount; g++) {
+    forEachMember(table, g, (ord) => { if (ord + 1 > maxOrd) maxOrd = ord + 1; });
+  }
+  const score = new Int32Array(maxOrd);
+  const phrase = new Int32Array(maxOrd);
+  for (let g = 0; g < table.groupCount; g++) {
+    const sc = table.featureScoreQ6[g] as number;
+    const bp = bodyPhraseOf(table, g);
+    forEachMember(table, g, (ord) => {
+      if (ord >= 0 && ord < maxOrd) { score[ord] = sc; phrase[ord] = bp; }
+    });
+  }
+  return { score, phrase };
 }
 
 export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
@@ -51,27 +66,21 @@ export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
     if (!arr) { arr = []; bySig.set(sid, arr); }
     arr.push(g);
   }
+  const { score, phrase } = ordinalScoreTables(table);
   const buckets: SigBucket[] = [];
   for (const [sigId, groups] of bySig) {
-    // Member-wise merge across feature sets: production orders DOCUMENTS by
-    // (score desc, bodyPhrase desc, ordinal asc). Concatenating whole
-    // feature-set groups mis-orders tied sets whose members interleave by
-    // ordinal, so sort the merged member list with per-member keys.
-    const entries: Array<{ ord: number; score: number; bp: number }> = [];
-    for (const g of groups) {
-      const fid = table.groupFeatureSet[g] as number;
-      const score = table.featureScoreQ6[fid] as number;
-      const bp = bodyPhraseOf(table, fid);
-      forEachMember(table, g, (ord) => entries.push({ ord, score, bp }));
-    }
-    entries.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
-    buckets.push({
-      sigId,
-      membersSorted: entries.map((e) => e.ord),
-      memberScore: entries.map((e) => e.score),
-      memberBp: entries.map((e) => e.bp),
-      cursor: 0,
+    const members: number[] = [];
+    for (const g of groups) members.push(...collectMembers(table, g));
+    members.sort((a, b) => {
+      const sa = score[a] as number;
+      const sb = score[b] as number;
+      if (sb !== sa) return sb - sa;
+      const pa = phrase[a] as number;
+      const pb = phrase[b] as number;
+      if (pb !== pa) return pb - pa;
+      return a - b;
     });
+    buckets.push({ sigId, membersSorted: members, cursor: 0 });
   }
   return buckets;
 }
@@ -127,17 +136,11 @@ export function tarjanScc(n: number, edges: Uint32Array, edgeCount: number): num
 export function rankGroups(
   table: GroupTable,
   compareSignatures: SignatureComparator,
-  /**
-   * @deprecated Retained for API compatibility. Ordering keys are now derived
-   * per-member from the group table itself; a per-signature hint cannot
-   * represent tied feature sets with different scores/bp inside one bucket,
-   * and using it mis-ordered frontier/block heads (Bugbot). Ignored.
-   */
-  scoreOfOrdinalHint: ((sigId: number) => { scoreQ6: number; bodyPhraseCount: number }) | undefined,
+  scoreOfOrdinalHint: (sigId: number) => { scoreQ6: number; bodyPhraseCount: number },
   limit: number,
 ): RankedGroupOrder {
-  void scoreOfOrdinalHint;
   const buckets = buildSignatureBuckets(table);
+  const { score: scoreByOrd, phrase: phraseByOrd } = ordinalScoreTables(table);
   const B = buckets.length;
   const edges: number[] = [];
   let bucketCompares = 0;
@@ -168,39 +171,33 @@ export function rankGroups(
     indeg[b] = (indeg[b] as number) + 1;
   }
   // Block member lists sorted by within-order across buckets in the SCC.
-  type Super = {
-    isBlock: boolean; members: number[]; memberScore: number[]; memberBp: number[];
-    cursor: number; sigIds: number[];
-  };
+  type Super = { isBlock: boolean; members: number[]; cursor: number; sigIds: number[] };
   const supers: Super[] = comps.map((comp) => {
     if (comp.length === 1) {
       const bk = buckets[comp[0] as number] as SigBucket;
-      return { isBlock: false, members: bk.membersSorted, memberScore: bk.memberScore, memberBp: bk.memberBp, cursor: 0, sigIds: [bk.sigId] };
+      return { isBlock: false, members: bk.membersSorted, cursor: 0, sigIds: [bk.sigId] };
     }
     const all: Array<{ ord: number; score: number; bp: number }> = [];
     for (const b of comp) {
       const bk = buckets[b] as SigBucket;
-      for (let i = 0; i < bk.membersSorted.length; i++) {
-        all.push({ ord: bk.membersSorted[i] as number, score: bk.memberScore[i] as number, bp: bk.memberBp[i] as number });
+      for (const ord of bk.membersSorted) {
+        all.push({ ord, score: scoreByOrd[ord] as number, bp: phraseByOrd[ord] as number });
       }
     }
     all.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
-    return {
-      isBlock: true,
-      members: all.map((m) => m.ord), memberScore: all.map((m) => m.score), memberBp: all.map((m) => m.bp),
-      cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId),
-    };
+    return { isBlock: true, members: all.map((m) => m.ord), cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
   });
 
+  const keyOrd = (s: Super): number => s.members[s.cursor] as number;
   const better = (ga: number, gb: number): boolean => {
     const a = supers[ga] as Super; const b = supers[gb] as Super;
-    // Within-order at frontier from the CURRENT head member's own keys
-    // (score desc, bodyPhrase desc, ordinal asc) — derived from the table.
-    const sa = a.memberScore[a.cursor] as number; const sb = b.memberScore[b.cursor] as number;
+    const oa = keyOrd(a); const ob = keyOrd(b);
+    const sa = scoreByOrd[oa] as number; const sb = scoreByOrd[ob] as number;
+    const pa = phraseByOrd[oa] as number; const pb = phraseByOrd[ob] as number;
+    // Within-order at frontier: score desc, bodyPhrase desc, ordinal asc.
     if (sb !== sa) return sb < sa;
-    const pa = a.memberBp[a.cursor] as number; const pb = b.memberBp[b.cursor] as number;
     if (pb !== pa) return pb < pa;
-    return (a.members[a.cursor] as number) < (b.members[b.cursor] as number);
+    return oa < ob;
   };
   // Simple frontier selection (prototype): linear scan for best ready supernode.
   // Production uses a binary heap (cf. BinaryMaxHeap in rankHeap.ts).
@@ -568,16 +565,13 @@ export function rankGroupsCertified(
   };
 }
 
+/** Per-signature exact depth from a planned global order (relevance per position). */
 /**
- * Per-signature exact depth from a planned global order (relevance per position).
- * `strategy` mirrors production representative-depth accounting:
- * - "separate" (default): only non-related rows count toward the primary
- *   limit; related rows count only toward relatedLimit.
- * - "hybrid": related rows ALSO count toward the primary limit (they are
- *   primary-eligible when intermixed), so a related row at position i can
- *   satisfy primary depth. Counting related as primary-ineligible under
- *   hybrid under-retains (Bugbot) — pass the strategy the engine will use.
- * - "none": no primary/related split; every row counts toward `limit`.
+ * `strategy` mirrors production depth accounting: "separate" (default) counts
+ * only non-related rows toward primary; "hybrid" also counts related rows
+ * toward primary; "none" counts every row toward `limit`. (Merged form:
+ * autofix made hybrid unconditional, which breaks separate-strategy engines;
+ * explicit strategy restores both semantics.)
  */
 export function perSignatureDepths(
   orderSigIds: Int32Array, limit: number, relatedLimit: number, isRelated: Uint8Array,

@@ -72,17 +72,7 @@ export function hashFacts(facts: Int32Array, slot: number): number {
   return h >>> 0;
 }
 
-/** FLAGS bits that belong to *retrieval* evidence: which recall paths fired
- * (standalone/topical/equivalent recall) and their title/phrase match bits.
- * Score-only bits (exactTitle, morphologyTitle, typo, directClass, ...) are
- * deliberately excluded: hashing the whole FLAGS word would split retrieval
- * groups by score evidence and overstate retrieval-group cardinality. */
-export const RETRIEVAL_FLAG_MASK =
-  FLAG.STANDALONE_RECALL | FLAG.TOPICAL_RECALL | FLAG.EQUIVALENT_RECALL |
-  FLAG.TOPICAL_RECALL_TITLE | FLAG.TOPICAL_PRIMARY_TITLE | FLAG.TOPICAL_RECALL_PHRASE |
-  FLAG.EQUIVALENT_RECALL_TITLE | FLAG.EQUIVALENT_RECALL_BODY;
-
-/** Retrieval-only hash: title/body concept masks + retrieval FLAGS subset.
+/** Retrieval-only hash: title/body concept masks + flags recall bits subset.
  *  Demonstrates that retrieval groups are coarser than feature sets. */
 export function hashRetrieval(facts: Int32Array, slot: number): number {
   const base = slot * EVIDENCE_FACT_COUNT;
@@ -94,6 +84,17 @@ export function hashRetrieval(facts: Int32Array, slot: number): number {
   h ^= (facts[base + F.FLAGS] | 0) & RETRIEVAL_FLAG_MASK;
   return (Math.imul(h, 0x85ebca6b) >>> 0) >>> 0;
 }
+
+/** FLAGS bits that belong to *retrieval* evidence: which recall paths fired
+ * (standalone/topical/equivalent) and their title/phrase match bits.
+ * Score-only bits (exactTitle, morphologyTitle, typo, directClass) excluded:
+ * hashing the whole FLAGS word would split retrieval groups by score
+ * evidence. (Merged form: Bugbot autofix masked to recall bits; the
+ * title/phrase match bits are also retrieval-source evidence.) */
+export const RETRIEVAL_FLAG_MASK =
+  FLAG.STANDALONE_RECALL | FLAG.TOPICAL_RECALL | FLAG.EQUIVALENT_RECALL |
+  FLAG.TOPICAL_RECALL_TITLE | FLAG.TOPICAL_PRIMARY_TITLE | FLAG.TOPICAL_RECALL_PHRASE |
+  FLAG.EQUIVALENT_RECALL_TITLE | FLAG.EQUIVALENT_RECALL_BODY;
 
 function coverageBand(milli: number): number {
   if (!(milli > 0)) return 0;
@@ -192,7 +193,7 @@ export function scoreQ6FromFacts(facts: Int32Array, slot: number, w: ScoreWeight
   else if (cc === 2) s += w.configuredKeyMilli;
   if (flags & 32) s += w.canonicalKey;
   if (flags & 16384) s += w.morphology;
-  const typoUnits = Math.min((facts[b + F.TYPO_PACKED] | 0) % 1000, 2);
+  const typoUnits = Math.min(Math.floor(((facts[b + F.TYPO_PACKED] | 0) % 1000) / 10), 2);
   s += typoUnits * w.typoPerUnit;
   const vb = facts[b + F.VERSION_BAND] | 0;
   if (vb === 1) s += w.versionWeak;
@@ -202,6 +203,12 @@ export function scoreQ6FromFacts(facts: Int32Array, slot: number, w: ScoreWeight
   s += (facts[b + F.PHRASE_ADJACENCY_Q4] | 0) * w.phraseAdjacencyPerQ4;
   s += (facts[b + F.BODY_LEXICAL_MILLI] | 0) * w.bodyLexicalPerMilli;
   s += (facts[b + F.RELATIONSHIP_STRENGTH_MILLI] | 0) * w.relationshipPerMilli;
+  s += (facts[b + F.STANDALONE_RECALL_SCORE_MILLI] | 0) * 1000;
+  s += (facts[b + F.TOPICAL_RECALL_SCORE_MILLI] | 0) * 1000;
+  s += (facts[b + F.EQUIVALENT_RECALL_SCORE_MILLI] | 0) * 1000;
+  s += (facts[b + F.CONFIGURED_FORM_EVIDENCE_MILLI] | 0) * 800;
+  s += (facts[b + F.CONFIGURED_PREFIX_RECALL_MILLI] | 0) * w.bodyLexicalPerMilli;
+  s += (facts[b + F.RETRIEVAL_SCORE_MILLI] | 0) * 1000;
   return s | 0;
 }
 

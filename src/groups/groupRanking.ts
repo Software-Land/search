@@ -44,8 +44,28 @@ export function rankGrouped(
   }
   return {
     mode: "uniform",
-    order: rankGroups(table, compareSignatures, undefined, Math.max(plan.limit, plan.relatedLimit)),
+    order: rankGroups(table, compareSignatures, hintFor(table), Math.max(plan.limit, plan.relatedLimit)),
   };
 }
 
 export { perSignatureDepths, uniformDepthForDeepest } from "./ranking.js";
+
+import { EVIDENCE_FACT_COUNT, F } from "./types.js";
+
+/** Representative (score, bodyPhraseCount) per signature, derived from the
+ * table's first feature set under that signature. rankGroups' ordering keys
+ * are per-member from ordinal tables; the hint is retained for signature
+ * param compatibility and now returns table-derived values, never stale. */
+function hintFor(table: GroupTable): (sigId: number) => { scoreQ6: number; bodyPhraseCount: number } {
+  const bySig = new Map<number, { scoreQ6: number; bodyPhraseCount: number }>();
+  for (let g = 0; g < table.groupCount; g++) {
+    const sid = table.groupSignature[g] as number;
+    if (bySig.has(sid)) continue;
+    const fid = table.groupFeatureSet[g] as number;
+    bySig.set(sid, {
+      scoreQ6: table.featureScoreQ6[fid] as number,
+      bodyPhraseCount: table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_PHRASE_COUNT] as number,
+    });
+  }
+  return (sigId) => bySig.get(sigId) ?? { scoreQ6: 0, bodyPhraseCount: 0 };
+}

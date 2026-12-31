@@ -25,7 +25,7 @@ function mulberry(seed: number): () => number {
   return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 
-/** Adapter: production FeatureVector (milli-grid values) -> 18 kernel facts. */
+/** Adapter: production FeatureVector (milli-grid values) -> kernel facts. */
 export function fvToFacts(fv: Partial<FeatureVector>): number[] {
   const r = new Array<number>(EVIDENCE_FACT_COUNT).fill(0);
   let flags = 0;
@@ -59,13 +59,19 @@ export function fvToFacts(fv: Partial<FeatureVector>): number[] {
   r[F.BODY_PHRASE_COUNT] = fv.bodyPhraseCount || 0;
   r[F.DIRECT_BODY_OCCURRENCE_COUNT] = typeof fv.directBodyOccurrenceCount === "number" ? fv.directBodyOccurrenceCount : 0;
   r[F.PHRASE_ADJACENCY_Q4] = Math.round((fv.phraseAdjacency || 0) * 4);
-  r[F.TYPO_PACKED] = Math.min(Math.round(fv.typoDistance || 0), 2);
+  r[F.TYPO_PACKED] = Math.min(Math.round(fv.typoDistance || 0), 2) * 10;
   r[F.VERSION_BAND] = fv.versionMatch === "dotted" || fv.versionMatch === "compact-dotted" ? 2 : fv.versionMatch ? 1 : 0;
   r[F.CONFIGURED_CLASS] = fv.configuredConceptMatch === "key-in-title" ? 2 : fv.configuredConceptMatch === "form" ? 1 : 0;
   r[F.RELEVANCE_KIND] = fv.relevanceKind === "related" ? 1 : 0;
   r[F.RELATIONSHIP_STRENGTH_MILLI] = Math.round((fv.relationshipStrength || 0) * 1000);
   r[F.TITLE_TOKEN_COUNT] = fv.titleTokenCount || 0;
   r[F.CONTEXTUAL_PREFIX_MILLI] = Math.round((fv.contextualPrefixQuality || 0) * 1000);
+  r[F.STANDALONE_RECALL_SCORE_MILLI] = Math.round((Number(fv.standaloneRecallScore) || 0) * 1000);
+  r[F.TOPICAL_RECALL_SCORE_MILLI] = Math.round((Number(fv.topicalRecallScore) || 0) * 1000);
+  r[F.EQUIVALENT_RECALL_SCORE_MILLI] = Math.round((Number(fv.equivalentRecallScore) || 0) * 1000);
+  r[F.CONFIGURED_FORM_EVIDENCE_MILLI] = Math.round((fv.configuredFormEvidence || 0) * 1000);
+  r[F.CONFIGURED_PREFIX_RECALL_MILLI] = Math.round((Number(fv.configuredPrefixRecallScore) || 0) * 1000);
+  r[F.RETRIEVAL_SCORE_MILLI] = Math.round((fv.retrievalScore || 0) * 1000);
   return r;
 }
 
@@ -371,8 +377,8 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
     }
     // (ii) Typo packing: tier splits feature sets, not signatures or scores.
     {
-      const r1 = base(); r1[F.TYPO_PACKED] = 1;
-      const r2 = base(); r2[F.TYPO_PACKED] = 1 + 2 * 1000;
+      const r1 = base(); r1[F.TYPO_PACKED] = 1 * 10;
+      const r2 = base(); r2[F.TYPO_PACKED] = 1 * 10 + 2 * 1000;
       const tab = buildQueryGroups(factsFor([r1, r2]), new Int32Array([0, 1]), 10);
       const scores = [...tab.featureScoreQ6];
       check("typo tier: split feature sets, same signature, equal score (+0.35)",
@@ -425,15 +431,20 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       const noneEv = producerEligibility({ directBodyOccurrenceCount: -1 }).eligible === false;
       let threw = "";
       try { stampEvidenceFacts({ directBodyOccurrenceCount: -1 }, out, 0); } catch (e) { threw = String(e); }
-      const unmodelled = producerEligibility({ directBodyOccurrenceCount: 1, retrievalScore: 0.5 });
+      const withRetrieval = producerEligibility({ directBodyOccurrenceCount: 1, retrievalScore: 0.5 });
+      const arrR = new Int32Array(EVIDENCE_FACT_COUNT);
+      stampEvidenceFacts({ directBodyOccurrenceCount: 1, retrievalScore: 0.5 }, arrR, 0);
+      const arr0 = new Int32Array(EVIDENCE_FACT_COUNT);
+      stampEvidenceFacts({ directBodyOccurrenceCount: 1 }, arr0, 0);
       check("producer: absent directClass classified (not conflated to none)",
         stamped === classifyDirect(weakBody) && stamped !== "none" && band === 1,
         `stamped=${stamped} band=${band}`);
       check("producer: occurrence sentinel fails closed (eligibility + throw)",
         noneEv && threw.includes("occurrence-uncomputed"), threw.slice(0, 90));
-      check("producer: unmodelled retrievalScore fails closed",
-        !unmodelled.eligible && unmodelled.reasons.some((r) => r.includes("retrievalScore")),
-        unmodelled.reasons.join(";"));
+      check("producer: retrievalScore modelled (fact 23, score +0.5) after schema v2 merge",
+        withRetrieval.eligible && (arrR[F.RETRIEVAL_SCORE_MILLI] as number) === 500 &&
+        scoreQ6FromFacts(arrR, 0) - scoreQ6FromFacts(arr0, 0) === 500_000,
+        `elig=${withRetrieval.eligible} fact23=${arrR[F.RETRIEVAL_SCORE_MILLI]}`);
     }
     // (viii) Generalized P1 retain proof vs brute-force member-wise oracle:
     // 300 randomized trials across title/multi-token/phrase fact shapes,
