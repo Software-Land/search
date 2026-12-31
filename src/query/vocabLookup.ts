@@ -1,0 +1,761 @@
+/**
+ * Per-index reusable vocabulary lookups for query analysis.
+ *
+ * Replaces the per-query `new Set(vocabulary)` clones and linear
+ * prefix/typo scans in `analyze.ts` / `SearchEngine.ts` with sorted term
+ * arrays + binary search, plus a 3-disjoint-segment index for bounded
+ * (<= 2 edit) candidate generation. One `VocabLookup` is built per distinct
+ * vocabulary scope and reused across queries; scopes are invalidated by
+ * source-collection identity + size and by a content hash of plugin
+ * `lexicon()` / `lemmaTableKeys()` contributions, so a mutable custom
+ * plugin cannot leave stale results behind.
+ *
+ * Distinct scopes preserved from the pre-index implementation:
+ * - `lex`       title/prefix base words union plugin `lexicon()` (all lengths)
+ * - `prefix`    surface words union plugin `lexicon()` (all lengths)
+ * - `spelling`  `lex` union plugin `lemmaTableKeys()` of length >= 5
+ * - `typo`      title words union plugin `lexicon()`/`lemmaTableKeys()` >= 5
+ * - `surface`   raw surface vocabulary, no plugin union (engine attach check)
+ *
+ * Internal. Not a public root export.
+ */
+
+import {
+  allowPrefixMatch,
+  DEFAULT_STOP,
+  levenshteinAtMost,
+} from "../text/text.js";
+import { isAllDigitToken } from "../text/versionForms.js";
+import { throwIfAborted } from "../cancel.js";
+import type { SearchIndex, SearchPlugin } from "../types.js";
+
+/** Minimum length for lemma-table keys to join typo generation (legacy rule). */
+export const MIN_SPELLING_KEY_LENGTH = 5;
+/** Legacy final-token prefix gates, unchanged. */
+const MIN_FINAL_PREFIX_LEN = 4;
+const MAX_PREFIX_COMPLETIONS = 48;
+/** Queries shorter than this use an exact length-band scan (segments would be length 1). */
+const SEGMENT_MIN_QUERY_LENGTH = 6;
+const MAX_UNSORTED_CACHE_ENTRIES = 8;
+
+function isDigitOnly(word: string): boolean {
+  return /^\d+$/.test(word);
+}
+
+function isPlausibleCompletionToken(word: unknown): boolean {
+  return typeof word === "string" && /^[a-z]+$/.test(word);
+}
+
+/** 32-bit FNV-1a over the `len` code units of `text` starting at `start`. */
+function hashSubstring(text: string, start: number, len: number): number {
+  let h = 0x811c9dc5;
+  for (let i = start; i < start + len; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function wordFingerprint(word: unknown): number {
+  const s = typeof word === "string" ? word : `${typeof word}:${String(word)}`;
+  return hashSubstring(s, 0, s.length);
+}
+
+/**
+ * Balanced 3-way partition sizes for a token of length `m`: contiguous,
+ * covering, differing by at most one, larger segments first.
+ */
+function partitionSizes(m: number): [number, number, number] {
+  const base = Math.floor(m / 3);
+  const rem = m - base * 3;
+  return [base + (rem > 0 ? 1 : 0), base + (rem > 1 ? 1 : 0), base];
+}
+
+interface QuerySegment {
+  text: string;
+  start: number;
+}
+
+function partitionToken(token: string): QuerySegment[] {
+  const sizes = partitionSizes(token.length);
+  const out: QuerySegment[] = [];
+  let start = 0;
+  for (const size of sizes) {
+    out.push({ text: token.slice(start, start + size), start });
+    start += size;
+  }
+  return out;
+}
+
+/**
+ * Segment lengths a candidate of length `n` must be indexed under so every
+ * query of length `m` with |m - n| <= 2 and m >= SEGMENT_MIN_QUERY_LENGTH
+ * can probe it. Only lengths >= 2 occur for m >= 6.
+ */
+function segmentLengthsForCandidateLength(n: number): number[] {
+  const out = new Set<number>();
+  const lo = Math.max(SEGMENT_MIN_QUERY_LENGTH, n - 2);
+  for (let m = lo; m <= n + 2; m++) {
+    for (const size of partitionSizes(m)) {
+      if (size >= 2) out.add(size);
+    }
+  }
+  return [...out];
+}
+
+/** Balanced 4-way partition sizes (for the independent <= 3-edit near check). */
+function partition4Sizes(m: number): [number, number, number, number] {
+  const base = Math.floor(m / 4);
+  const rem = m - base * 4;
+  return [
+    base + (rem > 0 ? 1 : 0),
+    base + (rem > 1 ? 1 : 0),
+    base + (rem > 2 ? 1 : 0),
+    base,
+  ];
+}
+
+function partition4Token(token: string): QuerySegment[] {
+  const sizes = partition4Sizes(token.length);
+  const out: QuerySegment[] = [];
+  let start = 0;
+  for (const size of sizes) {
+    out.push({ text: token.slice(start, start + size), start });
+    start += size;
+  }
+  return out;
+}
+
+/** Segment lengths for the <= 3-edit index: queries of length >= 8 (segments >= 2), candidate band +-3. */
+function nearSegmentLengthsForCandidateLength(n: number): number[] {
+  const out = new Set<number>();
+  const lo = Math.max(8, n - 3);
+  for (let m = lo; m <= n + 3; m++) {
+    for (const size of partition4Sizes(m)) {
+      if (size >= 2) out.add(size);
+    }
+  }
+  return [...out];
+}
+
+interface SegmentBucket {
+  hashes: Uint32Array;
+  ids: Uint32Array;
+  poss: Uint32Array;
+}
+
+/** In-place 2-pass 16-bit radix sort of bucket entries by hash ascending. */
+function sortBucketByHash(bucket: SegmentBucket): void {
+  const count = bucket.hashes.length;
+  if (count < 2) return;
+  const auxH = new Uint32Array(count);
+  const auxI = new Uint32Array(count);
+  const auxP = new Uint32Array(count);
+  const counts = new Uint32Array(65536);
+  const passes: Array<{
+    srcH: Uint32Array; srcI: Uint32Array; srcP: Uint32Array;
+    dstH: Uint32Array; dstI: Uint32Array; dstP: Uint32Array;
+    shift: number;
+  }> = [
+    { srcH: bucket.hashes, srcI: bucket.ids, srcP: bucket.poss, dstH: auxH, dstI: auxI, dstP: auxP, shift: 0 },
+    { srcH: auxH, srcI: auxI, srcP: auxP, dstH: bucket.hashes, dstI: bucket.ids, dstP: bucket.poss, shift: 16 },
+  ];
+  for (const pass of passes) {
+    counts.fill(0);
+    for (let i = 0; i < count; i++) counts[(pass.srcH[i] >>> pass.shift) & 0xffff]++;
+    let offset = 0;
+    for (let b = 0; b < 65536; b++) {
+      const c = counts[b];
+      counts[b] = offset;
+      offset += c;
+    }
+    for (let i = 0; i < count; i++) {
+      const dest = counts[(pass.srcH[i] >>> pass.shift) & 0xffff]++;
+      pass.dstH[dest] = pass.srcH[i];
+      pass.dstI[dest] = pass.srcI[i];
+      pass.dstP[dest] = pass.srcP[i];
+    }
+  }
+}
+
+function equalRange(hashes: Uint32Array, hash: number): [number, number] {
+  let lo = 0;
+  let hi = hashes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (hashes[mid] < hash) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = lo;
+  hi = hashes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (hashes[mid] <= hash) lo = mid + 1;
+    else hi = mid;
+  }
+  return [start, lo];
+}
+
+/**
+ * Sorted-array vocabulary with binary-search membership/prefix queries,
+ * length-bucket word lists, and a lazily built segment index for
+ * bounded-edit candidate generation. Words are deduplicated strings in
+ * code-unit order (the same order as the legacy `Array.sort()`), which is
+ * what keeps every tie-break identical to the Set-based implementation.
+ */
+export class VocabLookup {
+  readonly words: string[];
+  private readonly byLengthWords = new Map<number, string[]>();
+  private readonly byLengthIds = new Map<number, number[]>();
+  private segmentBuckets: Map<string, SegmentBucket> | null = null;
+  private nearSegmentBuckets: Map<string, SegmentBucket> | null = null;
+  private readonly seenStamp: Int32Array;
+  private seenGeneration = 0;
+
+  constructor(source: Iterable<unknown> | null | undefined) {
+    const unique = new Set<string>();
+    if (source) {
+      for (const word of source) {
+        if (typeof word === "string") unique.add(word);
+      }
+    }
+    this.words = [...unique].sort();
+    for (let id = 0; id < this.words.length; id++) {
+      const word = this.words[id];
+      const len = word.length;
+      let list = this.byLengthWords.get(len);
+      if (!list) {
+        list = [];
+        this.byLengthWords.set(len, list);
+        this.byLengthIds.set(len, []);
+      }
+      list.push(word);
+      this.byLengthIds.get(len)!.push(id);
+    }
+    this.seenStamp = new Int32Array(this.words.length);
+  }
+
+  get size(): number {
+    return this.words.length;
+  }
+
+  private lowerBound(target: string): number {
+    let lo = 0;
+    let hi = this.words.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.words[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** Exact membership. Non-strings are never members (legacy Set semantics). */
+  has(word: unknown): boolean {
+    if (typeof word !== "string") return false;
+    const i = this.lowerBound(word);
+    return i < this.words.length && this.words[i] === word;
+  }
+
+  /**
+   * Legacy `isPrefixOfVocabulary`: token length >= 4 and some strictly
+   * longer vocabulary word starts with it.
+   */
+  hasVocabularyPrefix(token: unknown): boolean {
+    const t = typeof token === "string" ? token : String(token || "");
+    if (t.length < 4) return false;
+    let i = this.lowerBound(t);
+    if (this.words[i] === t) i += 1;
+    const next = this.words[i];
+    return next !== undefined && next.length > t.length && next.startsWith(t);
+  }
+
+  /** Any vocabulary word (including an exact equal) starting with `prefix`. */
+  hasWordWithPrefix(prefix: string): boolean {
+    const i = this.lowerBound(prefix);
+    const next = this.words[i];
+    return next !== undefined && next.startsWith(prefix);
+  }
+
+  /** Half-open index range `[lo, hi)` of words starting with `prefix`. */
+  private prefixRange(prefix: string): [number, number] {
+    const lo = this.lowerBound(prefix);
+    let left = lo;
+    let right = this.words.length;
+    while (left < right) {
+      const mid = (left + right) >>> 1;
+      const word = this.words[mid];
+      if (word < prefix || word.startsWith(prefix)) left = mid + 1;
+      else right = mid;
+    }
+    return [lo, left];
+  }
+
+  /**
+   * Legacy `prefixCompletions` semantics, unchanged: length/digit/stopword
+   * gates, plausible `[a-z]+` words strictly longer than the prefix passing
+   * `allowPrefixMatch`, code-unit sorted, and `[]` once more than
+   * MAX_PREFIX_COMPLETIONS candidates prove the prefix too ambiguous.
+   * Only the contiguous sorted range can match, so this stops at overflow
+   * instead of scanning the whole vocabulary.
+   */
+  prefixCompletions(prefix: string): string[] {
+    const t = String(prefix || "");
+    if (t.length < MIN_FINAL_PREFIX_LEN) return [];
+    if (isAllDigitToken(t) || /\d/.test(t)) return [];
+    if (DEFAULT_STOP.has(t)) return [];
+    const [lo, hi] = this.prefixRange(t);
+    const out: string[] = [];
+    for (let i = lo; i < hi; i++) {
+      const w = this.words[i];
+      if (!isPlausibleCompletionToken(w)) continue;
+      if (w.length <= t.length) continue;
+      if (!allowPrefixMatch(t, w)) continue;
+      out.push(w);
+      if (out.length > MAX_PREFIX_COMPLETIONS) return [];
+    }
+    return out;
+  }
+
+  /** Vocabulary words of exactly `length`, in code-unit order. */
+  wordsOfLength(length: number): string[] {
+    return this.byLengthWords.get(length) ?? [];
+  }
+
+  /**
+   * Legacy `lexiconWords` ordering over this scope: length in `[min, max]`,
+   * non-digit-only, sorted by length descending then code-unit ascending,
+   * capped at `cap` entries when `cap > 0`. Length buckets are already in
+   * code-unit order, so emitting longest-first reproduces the legacy sort.
+   */
+  lexiconWords({ min = 5, max = 18, cap = 400 }: { min?: number; max?: number; cap?: number } = {}): string[] {
+    const out: string[] = [];
+    for (let len = max; len >= min; len--) {
+      const list = this.byLengthWords.get(len);
+      if (!list) continue;
+      for (const w of list) {
+        if (isDigitOnly(w)) continue;
+        out.push(w);
+        if (cap > 0 && out.length >= cap) return out;
+      }
+    }
+    return out;
+  }
+
+  private buildSegmentBuckets(
+    minWordLength: number,
+    lengthsFor: (candidateLength: number) => number[],
+    signal?: AbortSignal
+  ): Map<string, SegmentBucket> {
+    const buckets = new Map<string, SegmentBucket>();
+    for (const [len, ids] of this.byLengthIds) {
+      if (len < minWordLength) continue;
+      throwIfAborted(signal);
+      const wordsOfLen = this.byLengthWords.get(len)!;
+      for (const segLen of lengthsFor(len)) {
+        if (segLen > len) continue;
+        const positions = len - segLen + 1;
+        const total = ids.length * positions;
+        const hashes = new Uint32Array(total);
+        const entryIds = new Uint32Array(total);
+        const poss = new Uint32Array(total);
+        let cursor = 0;
+        for (let k = 0; k < ids.length; k++) {
+          const word = wordsOfLen[k];
+          const id = ids[k];
+          for (let pos = 0; pos < positions; pos++) {
+            hashes[cursor] = hashSubstring(word, pos, segLen);
+            entryIds[cursor] = id;
+            poss[cursor] = pos;
+            cursor++;
+          }
+        }
+        const bucket: SegmentBucket = { hashes, ids: entryIds, poss };
+        sortBucketByHash(bucket);
+        buckets.set(`${len}:${segLen}`, bucket);
+      }
+    }
+    return buckets;
+  }
+
+  private ensureSegmentIndex(signal?: AbortSignal): Map<string, SegmentBucket> {
+    if (!this.segmentBuckets) {
+      this.segmentBuckets = this.buildSegmentBuckets(4, segmentLengthsForCandidateLength, signal);
+    }
+    return this.segmentBuckets;
+  }
+
+  private ensureNearSegmentIndex(signal?: AbortSignal): Map<string, SegmentBucket> {
+    if (!this.nearSegmentBuckets) {
+      this.nearSegmentBuckets = this.buildSegmentBuckets(6, nearSegmentLengthsForCandidateLength, signal);
+    }
+    return this.nearSegmentBuckets;
+  }
+
+  private nextGeneration(): number {
+    this.seenGeneration++;
+    if (this.seenGeneration >= 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.seenGeneration = 1;
+    }
+    return this.seenGeneration;
+  }
+
+  /**
+   * Exact indexed equivalent of the legacy `isNearSingleLexiconWord` scan in
+   * `analyzeRepair.ts` (<= 3 edits, independent of the <= 2 spelling path):
+   * some word of length >= 6 starts with the token, the token starts with
+   * the word (length diff <= 3), or a word within length +-3 and
+   * shorter/longer >= 0.7 is within edit distance 3. The last condition is
+   * generated by a 4-disjoint-segment index (with <= 3 edits assigned to
+   * segments, one segment is always clean; probe positions tolerate the
+   * <= 3 net shift) and verified with bounded exact Levenshtein 3, so the
+   * boolean result is identical. Tokens shorter than 8 use an exact
+   * length-band scan for that condition.
+   */
+  hasNearSingleWord(token: unknown, signal?: AbortSignal): boolean {
+    const t = String(token || "");
+    if (t.length < 6) return false;
+    if (this.hasWordWithPrefix(t)) return true;
+    for (let len = Math.max(6, t.length - 3); len <= t.length; len++) {
+      if (this.has(t.slice(0, len))) return true;
+    }
+    const ratioOk = (len: number) => {
+      const longer = Math.max(len, t.length);
+      const shorter = Math.min(len, t.length);
+      return shorter / longer >= 0.7;
+    };
+    if (t.length < 8) {
+      let checked = 0;
+      for (let len = Math.max(6, t.length - 3); len <= t.length + 3; len++) {
+        if (!ratioOk(len)) continue;
+        for (const w of this.wordsOfLength(len)) {
+          if ((checked++ & 4095) === 0) throwIfAborted(signal);
+          if (levenshteinAtMost(t, w, 3) <= 3) return true;
+        }
+      }
+      return false;
+    }
+    const buckets = this.ensureNearSegmentIndex(signal);
+    const generation = this.nextGeneration();
+    let checked = 0;
+    for (const segment of partition4Token(t)) {
+      throwIfAborted(signal);
+      const hash = hashSubstring(segment.text, 0, segment.text.length);
+      for (let len = Math.max(6, t.length - 3); len <= t.length + 3; len++) {
+        if (!ratioOk(len)) continue;
+        const bucket = buckets.get(`${len}:${segment.text.length}`);
+        if (!bucket) continue;
+        const [rangeLo, rangeHi] = equalRange(bucket.hashes, hash);
+        for (let i = rangeLo; i < rangeHi; i++) {
+          const pos = bucket.poss[i];
+          if (pos < segment.start - 3 || pos > segment.start + 3) continue;
+          const id = bucket.ids[i];
+          if (this.seenStamp[id] === generation) continue;
+          this.seenStamp[id] = generation;
+          if ((checked++ & 4095) === 0) throwIfAborted(signal);
+          if (levenshteinAtMost(t, this.words[id], 3) <= 3) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Best vocabulary form at edit distance 1..2 from `collapsed` (already
+   * trailing-repeat-collapsed by the caller), or null. Selection is the
+   * legacy total order — distance ascending, then code-unit ascending — so
+   * the result is independent of generation order.
+   *
+   * For `collapsed.length >= 6` candidates come from the 3-disjoint-segment
+   * index (see `bestViaSegments`); shorter shapes use an exact scan of the
+   * compatible length band only. Every generated candidate is verified with
+   * bounded exact Levenshtein, so generation only needs to be a superset.
+   */
+  bestEditWithin2(collapsed: string, { signal }: { signal?: AbortSignal } = {}): { form: string; distance: number } | null {
+    throwIfAborted(signal);
+    if (collapsed.length >= SEGMENT_MIN_QUERY_LENGTH) {
+      return this.bestViaSegments(collapsed, signal);
+    }
+    return this.bestViaLengthBand(collapsed, signal);
+  }
+
+  private bestViaLengthBand(collapsed: string, signal?: AbortSignal): { form: string; distance: number } | null {
+    let best: { form: string; distance: number } | null = null;
+    let checked = 0;
+    for (let len = Math.max(0, collapsed.length - 2); len <= collapsed.length + 2; len++) {
+      for (const cand of this.wordsOfLength(len)) {
+        if ((checked++ & 1023) === 0) throwIfAborted(signal);
+        const d = levenshteinAtMost(collapsed, cand, 2);
+        if (d === 0 || d > 2) continue;
+        if (!best || d < best.distance || (d === best.distance && cand < best.form)) {
+          best = { form: cand, distance: d };
+        }
+      }
+    }
+    return best;
+  }
+
+  private bestViaSegments(collapsed: string, signal?: AbortSignal): { form: string; distance: number } | null {
+    const buckets = this.ensureSegmentIndex(signal);
+    const m = collapsed.length;
+    this.seenGeneration++;
+    if (this.seenGeneration >= 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.seenGeneration = 1;
+    }
+    const generation = this.seenGeneration;
+    let best: { form: string; distance: number } | null = null;
+    let verified = 0;
+    const verify = (id: number) => {
+      if (this.seenStamp[id] === generation) return;
+      this.seenStamp[id] = generation;
+      if ((verified++ & 1023) === 0) throwIfAborted(signal);
+      const cand = this.words[id];
+      const d = levenshteinAtMost(collapsed, cand, 2);
+      if (d === 0 || d > 2) return;
+      if (!best || d < best.distance || (d === best.distance && cand < best.form)) {
+        best = { form: cand, distance: d };
+      }
+    };
+    for (const segment of partitionToken(collapsed)) {
+      throwIfAborted(signal);
+      const hash = hashSubstring(segment.text, 0, segment.text.length);
+      for (let len = m - 2; len <= m + 2; len++) {
+        const bucket = buckets.get(`${len}:${segment.text.length}`);
+        if (!bucket) continue;
+        const [rangeLo, rangeHi] = equalRange(bucket.hashes, hash);
+        for (let i = rangeLo; i < rangeHi; i++) {
+          const pos = bucket.poss[i];
+          if (pos < segment.start - 2 || pos > segment.start + 2) continue;
+          verify(bucket.ids[i]);
+        }
+      }
+    }
+    return best;
+  }
+}
+
+/** The five distinct vocabulary scopes query preparation consults. */
+export interface QueryVocabScopes {
+  /** Title (or caller `lexicon`) words union plugin `lexicon()`, all lengths. */
+  lex: VocabLookup;
+  /** Surface/prefix words union plugin `lexicon()`; identical to `lex` when no separate prefix source exists. */
+  prefix: VocabLookup;
+  /** `lex` union plugin `lemmaTableKeys()` of length >= MIN_SPELLING_KEY_LENGTH. */
+  spelling: VocabLookup;
+  /** Title words union plugin `lexicon()`/`lemmaTableKeys()` of length >= MIN_SPELLING_KEY_LENGTH. */
+  typo: VocabLookup;
+  /** Raw surface vocabulary with no plugin union (engine prefix check). */
+  surface: VocabLookup;
+}
+
+interface CollectedPluginVocab {
+  key: string;
+  lexiconWords: unknown[];
+  lemmaKeysGe5: string[];
+}
+
+const pluginObjectIds = new WeakMap<object, number>();
+let nextPluginObjectId = 1;
+
+function objectId(obj: object): number {
+  let id = pluginObjectIds.get(obj);
+  if (id === undefined) {
+    id = nextPluginObjectId++;
+    pluginObjectIds.set(obj, id);
+  }
+  return id;
+}
+
+function pluginGenerationTag(plugin: SearchPlugin): string {
+  const bag = plugin as unknown as Record<string, unknown>;
+  const parts: string[] = [];
+  for (const field of ["vocabGeneration", "generation", "indexIdentity", "version"]) {
+    const value = bag[field];
+    if (typeof value === "string" || typeof value === "number") parts.push(`${field}=${value}`);
+  }
+  return parts.join(",");
+}
+
+/**
+ * Iterate plugin `lexicon()` / `lemmaTableKeys()` contributions once,
+ * collecting the words and a content fingerprint (commutative double hash
+ * plus counts). Calling the hooks per query matches the legacy cost model
+ * for plugin-sized data while making invalidation content-addressed: any
+ * added, removed, or swapped word changes the fingerprint. Plugins may
+ * additionally expose a `vocabGeneration`/`generation` field, which is
+ * folded into the key.
+ */
+function collectPluginVocab(plugins: SearchPlugin[]): CollectedPluginVocab {
+  const lexiconWords: unknown[] = [];
+  const lemmaKeysGe5: string[] = [];
+  const keyParts: string[] = [];
+  for (const plugin of plugins) {
+    if (!plugin || typeof plugin !== "object") continue;
+    let sumHash = 0;
+    let xorHash = 0;
+    let count = 0;
+    let lenSum = 0;
+    const visit = (what: unknown) => {
+      const h = wordFingerprint(what);
+      sumHash = (sumHash + Math.imul(h, 2654435761)) >>> 0;
+      xorHash = (xorHash ^ ((h << 13) | (h >>> 19))) >>> 0;
+      count++;
+      lenSum += typeof what === "string" ? what.length : String(what).length;
+    };
+    if (typeof plugin.lexicon === "function") {
+      for (const w of plugin.lexicon()) {
+        lexiconWords.push(w);
+        visit(w);
+      }
+    }
+    if (typeof plugin.lemmaTableKeys === "function") {
+      for (const k of plugin.lemmaTableKeys()) {
+        if (typeof k === "string" && k.length >= MIN_SPELLING_KEY_LENGTH) {
+          lemmaKeysGe5.push(k);
+          visit(k);
+        }
+      }
+    }
+    keyParts.push(`${objectId(plugin)}:${pluginGenerationTag(plugin)}:${count}:${lenSum}:${sumHash.toString(16)}:${xorHash.toString(16)}`);
+  }
+  return { key: keyParts.join("|"), lexiconWords, lemmaKeysGe5 };
+}
+
+function buildScopes(args: {
+  lexBase: Iterable<unknown> | null | undefined;
+  prefixBase: Iterable<unknown> | null | undefined;
+  typoBase: Iterable<unknown> | null | undefined;
+  surfaceBase: Iterable<unknown> | null | undefined;
+  collected: CollectedPluginVocab;
+}): QueryVocabScopes {
+  const { collected } = args;
+  const lexiconGe5 = collected.lexiconWords.filter(
+    (w): w is string => typeof w === "string" && w.length >= MIN_SPELLING_KEY_LENGTH
+  );
+  const lex = new VocabLookup(args.lexBase);
+  // Plugin `lexicon()` words are few next to index vocabularies, but merging
+  // them into the sorted array here keeps every scope a single binary search.
+  const lexMerged = collected.lexiconWords.length
+    ? new VocabLookup([...lex.words, ...collected.lexiconWords])
+    : lex;
+  const surface = new VocabLookup(args.surfaceBase);
+  const prefix = args.prefixBase == null
+    ? lexMerged
+    : collected.lexiconWords.length === 0 && args.prefixBase === args.surfaceBase
+      ? surface
+      : new VocabLookup([...(args.prefixBase as Iterable<unknown>), ...collected.lexiconWords]);
+  const spelling = collected.lemmaKeysGe5.length
+    ? new VocabLookup([...lexMerged.words, ...collected.lemmaKeysGe5])
+    : lexMerged;
+  const typo = collected.lexiconWords.length === 0 &&
+    collected.lemmaKeysGe5.length === 0 &&
+    args.typoBase === args.lexBase
+    ? lexMerged
+    : new VocabLookup([
+        ...(args.typoBase ?? []),
+        ...lexiconGe5,
+        ...collected.lemmaKeysGe5,
+      ]);
+  return { lex: lexMerged, prefix, spelling, typo, surface };
+}
+
+interface IndexScopeEntry {
+  titleSet: SearchIndex["titleTokenSet"] | undefined;
+  surfaceSet: SearchIndex["surfaceVocabulary"] | undefined;
+  titleSize: number;
+  surfaceSize: number;
+  key: string;
+  scopes: QueryVocabScopes;
+}
+
+const indexScopeCache = new WeakMap<object, IndexScopeEntry>();
+
+/**
+ * Scopes for a built search index, cached on the index object itself and
+ * validated per query by set identity + size and the plugin content
+ * fingerprint. Re-indexing replaces the index object (and its sets), which
+ * misses the cache and rebuilds; in-place set growth/shrinkage and plugin
+ * mutation change the validation inputs and rebuild as well.
+ */
+export function resolveIndexVocabScopes(index: SearchIndex, plugins: SearchPlugin[]): QueryVocabScopes {
+  const titleSet = index.titleTokenSet;
+  const surfaceSet = index.surfaceVocabulary || index.titleTokenSet;
+  const collected = collectPluginVocab(plugins);
+  const titleSize = titleSet?.size ?? -1;
+  const surfaceSize = surfaceSet?.size ?? -1;
+  const cached = indexScopeCache.get(index);
+  if (
+    cached &&
+    cached.titleSet === titleSet &&
+    cached.surfaceSet === surfaceSet &&
+    cached.titleSize === titleSize &&
+    cached.surfaceSize === surfaceSize &&
+    cached.key === collected.key
+  ) {
+    return cached.scopes;
+  }
+  const scopes = buildScopes({
+    lexBase: titleSet,
+    prefixBase: surfaceSet,
+    typoBase: titleSet,
+    surfaceBase: surfaceSet,
+    collected,
+  });
+  indexScopeCache.set(index, { titleSet, surfaceSet, titleSize, surfaceSize, key: collected.key, scopes });
+  return scopes;
+}
+
+function iterableSize(value: unknown): number {
+  if (value instanceof Set || value instanceof Map) return value.size;
+  if (Array.isArray(value)) return value.length;
+  if (typeof value === "string") return value.length;
+  return -1;
+}
+
+function iterableCachePart(value: unknown): string {
+  if (typeof value === "string") return `str:${value.length}:${hashSubstring(value, 0, value.length).toString(16)}`;
+  if (value && typeof value === "object") return `obj:${objectId(value)}`;
+  return `other:${++uncacheableCounter}`;
+}
+
+let uncacheableCounter = 0;
+
+const analyzeScopeCache = new Map<string, QueryVocabScopes>();
+
+/**
+ * Scopes for a direct `analyzeQuery` call that did not supply prebuilt
+ * scopes. Cached by base-iterable identity + size and the plugin content
+ * fingerprint (bounded cache; fresh array literals simply rebuild).
+ * `prefixLexicon == null` keeps the legacy identity `prefix === lex`.
+ */
+export function resolveAnalyzeVocabScopes(args: {
+  lexicon?: Iterable<string> | Set<string> | null;
+  prefixLexicon?: Iterable<string> | Set<string> | null;
+  plugins: SearchPlugin[];
+}): QueryVocabScopes {
+  const lexicon = args.lexicon ?? [];
+  const hasPrefix = args.prefixLexicon != null;
+  const collected = collectPluginVocab(args.plugins);
+  const key = [
+    iterableCachePart(lexicon),
+    iterableSize(lexicon),
+    hasPrefix ? iterableCachePart(args.prefixLexicon) : "self",
+    hasPrefix ? iterableSize(args.prefixLexicon) : -1,
+    collected.key,
+  ].join("|");
+  const cached = analyzeScopeCache.get(key);
+  if (cached) return cached;
+  const scopes = buildScopes({
+    lexBase: lexicon,
+    prefixBase: hasPrefix ? args.prefixLexicon : null,
+    typoBase: lexicon,
+    surfaceBase: hasPrefix ? args.prefixLexicon : lexicon,
+    collected,
+  });
+  if (analyzeScopeCache.size >= MAX_UNSORTED_CACHE_ENTRIES) analyzeScopeCache.clear();
+  analyzeScopeCache.set(key, scopes);
+  return scopes;
+}

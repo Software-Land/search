@@ -5,6 +5,7 @@
 
 import { levenshtein } from "../text/text.js";
 import { throwIfAborted } from "../cancel.js";
+import { VocabLookup } from "./vocabLookup.js";
 
 /** Bound expensive compound repair of a user-controlled token. Same ceiling as exact segmentation. */
 export const MAX_COMPOUND_REPAIR_TOKEN_LENGTH = 64;
@@ -29,9 +30,10 @@ export function decodeLeet(token: unknown): string | null {
   return changed ? out : null;
 }
 
-type Lexicon = Iterable<string> | Set<string>;
+type Lexicon = Iterable<string> | Set<string> | VocabLookup;
 
 function lexiconWords(lexicon: Lexicon, { min = 5, max = 18, cap = 400 }: { min?: number; max?: number; cap?: number } = {}) {
+  if (lexicon instanceof VocabLookup) return lexicon.lexiconWords({ min, max, cap });
   const out: string[] = [];
   for (const w of lexicon) {
     if (typeof w !== "string") continue;
@@ -41,9 +43,14 @@ function lexiconWords(lexicon: Lexicon, { min = 5, max = 18, cap = 400 }: { min?
   return cap > 0 ? out.slice(0, cap) : out;
 }
 
-function isNearSingleLexiconWord(token: unknown, lexicon: Lexicon) {
+function isNearSingleLexiconWord(token: unknown, lexicon: Lexicon, signal?: AbortSignal) {
   const t = String(token || "");
   if (t.length < 6) return false;
+  if (lexicon instanceof VocabLookup) {
+    // Exact indexed equivalent of the scan below (<= 3 edits + prefix
+    // conditions + 0.7 ratio gate unchanged; see VocabLookup.hasNearSingleWord).
+    return lexicon.hasNearSingleWord(t, signal);
+  }
   for (const w of lexicon) {
     if (typeof w !== "string" || w.length < 6) continue;
     if (w.startsWith(t) || (t.startsWith(w) && t.length - w.length <= 3)) return true;
@@ -80,7 +87,7 @@ export function compoundSpellSegment(
   const t = String(token || "");
   if (t.length < 12) return null;
   if (t.length > MAX_COMPOUND_REPAIR_TOKEN_LENGTH) return null;
-  if (isNearSingleLexiconWord(t, lexicon)) return null;
+  if (isNearSingleLexiconWord(t, lexicon, signal)) return null;
   const words = lexiconWords(lexicon);
   if (!words.length) return null;
 
@@ -148,6 +155,12 @@ export interface SalvagedContainedTerm {
   matched: string;
 }
 
+/** Legacy membership gate: only Set-like/VocabLookup lexicons answer has(); plain iterables never match. */
+function lexiconHasWord(lexicon: Lexicon | undefined, word: string): boolean {
+  if (lexicon instanceof VocabLookup) return lexicon.has(word);
+  return Boolean(lexicon && "has" in lexicon && (lexicon as Set<string>).has(word));
+}
+
 /**
  * High-confidence salvage of one known term inside a long junk token.
  * Configured-concept keys (len≥4, with an expansion) or long lexicon/title terms (len≥7).
@@ -156,7 +169,7 @@ export interface SalvagedContainedTerm {
 export function salvageContainedTerm(
   token: unknown,
   { lexicon, configuredConceptKeys, signal }: {
-    lexicon?: Set<string> | Iterable<string>;
+    lexicon?: Set<string> | Iterable<string> | VocabLookup;
     configuredConceptKeys?: Iterable<string>;
     signal?: AbortSignal;
   } = {}
@@ -165,7 +178,7 @@ export function salvageContainedTerm(
   const t = String(token || "");
   if (t.length < 10) return null;
   if (t.length > MAX_COMPOUND_REPAIR_TOKEN_LENGTH) return null;
-  if (lexicon && "has" in lexicon && lexicon.has(t)) return null;
+  if (lexiconHasWord(lexicon, t)) return null;
 
   const keys = [...(configuredConceptKeys || [])].filter((k) => k.length >= 4).sort((a, b) => b.length - a.length);
   const long = t.length >= 12 ? lexiconWords(lexicon || [], { min: 7, max: 24 }).sort((a, b) => b.length - a.length) : [];
@@ -176,7 +189,7 @@ export function salvageContainedTerm(
     if (before.length + after.length < 4) return false;
     const leftover = `${before}${after}`;
     if (!leftoverLooksLikeJunk(leftover)) return false;
-    if (lexicon && leftover.length >= 5 && "has" in lexicon && lexicon.has(leftover)) return false;
+    if (leftover.length >= 5 && lexiconHasWord(lexicon, leftover)) return false;
     for (const w of long) {
       if (w !== term && leftover.includes(w)) return false;
     }

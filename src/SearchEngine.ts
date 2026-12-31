@@ -1,4 +1,6 @@
 import { analyzeQuery, exactExplicitQueryIntentKeys, suggestTypoForms } from "./query/analyze.js";
+// INTEGRATION (Workstream E): per-index vocab scopes for _prepareQuery only.
+import { resolveIndexVocabScopes, type VocabLookup } from "./query/vocabLookup.js";
 import { buildIndex, resolveSchema } from "./indexing/indexDocuments.js";
 import {
   compactIndexFromAnalyzed,
@@ -142,45 +144,24 @@ type RuntimeRetriever = {
   stats?: () => Record<string, unknown>;
 };
 
-function typoVocabulary(index: SearchIndex, plugins: SearchPlugin[]) {
-  const set = new Set(index.titleTokenSet || []);
-  for (const plugin of plugins) {
-    if (typeof plugin.lexicon === "function") {
-      for (const w of plugin.lexicon()) {
-        if (typeof w === "string" && w.length >= 5) set.add(w);
-      }
-    }
-    if (typeof plugin.lemmaTableKeys === "function") {
-      for (const w of plugin.lemmaTableKeys()) {
-        if (typeof w === "string" && w.length >= 5) set.add(w);
-      }
-    }
-  }
-  return set;
-}
+// INTEGRATION (Workstream E): typo vocabulary is now the cached per-index
+// `VocabLookup` scope from `resolveIndexVocabScopes` (title words union
+// plugin lexicon/lemma keys of length >= 5) — same membership, prefix, and
+// <= 2-edit semantics as the former per-query Set clone + linear scans.
 
-function isPrefixOfVocabulary(token: string, vocabulary: Set<string>) {
-  const t = String(token || "");
-  if (t.length < 4) return false;
-  for (const w of vocabulary) {
-    if (typeof w === "string" && w.length > t.length && w.startsWith(t)) return true;
-  }
-  return false;
-}
-
-function isKnownOrVocabularyPrefix(token: string, vocabulary: Set<string> | undefined) {
+function isKnownOrVocabularyPrefix(token: string, vocabulary: VocabLookup | undefined) {
   if (!vocabulary || !token) return false;
-  return vocabulary.has(token) || isPrefixOfVocabulary(token, vocabulary);
+  return vocabulary.has(token) || vocabulary.hasVocabularyPrefix(token);
 }
 
 function attachTypoAlternatives(
   query: AnalyzedQuery,
-  vocabulary: Set<string>,
+  vocabulary: VocabLookup,
   explicitQueryIntentKeys: Set<string>,
   {
     signal,
     prefixVocabulary,
-  }: { signal?: AbortSignal; prefixVocabulary?: Set<string> } = {}
+  }: { signal?: AbortSignal; prefixVocabulary?: VocabLookup } = {}
 ) {
   const extra: TypoCompanionConcept[] = [];
   const alternatives: QueryAlternative[] = [...(query.alternatives || [])];
@@ -407,15 +388,18 @@ export class SearchEngine {
     throwIfAborted(signal);
     const index = requireIndexed(this);
     const explicitQueryIntentKeys = exactExplicitQueryIntentKeys(this.plugins);
+    // INTEGRATION (Workstream E): cached per-index scopes replace the former
+    // per-query title/surface Set clones and typo-vocabulary clone. Scope
+    // contents are identical (see query/vocabLookup.ts).
+    const vocabScopes = resolveIndexVocabScopes(index, this.plugins);
     let query = analyzeQuery(rawQuery, {
       plugins: this.plugins,
-      lexicon: index.titleTokenSet,
-      prefixLexicon: index.surfaceVocabulary || index.titleTokenSet,
+      vocabScopes,
       signal,
     });
-    query = attachTypoAlternatives(query, typoVocabulary(index, this.plugins), explicitQueryIntentKeys, {
+    query = attachTypoAlternatives(query, vocabScopes.typo, explicitQueryIntentKeys, {
       signal,
-      prefixVocabulary: index.surfaceVocabulary || index.titleTokenSet,
+      prefixVocabulary: vocabScopes.surface,
     });
     return query;
   }
