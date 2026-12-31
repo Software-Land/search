@@ -126,15 +126,20 @@ export interface ExperimentalRetriever {
 }
 
 /**
- * Workstream K group ranking over the packed lane. Defaults: enabled for
- * packed-eligible ordinary searches (exact production rows via the groups
- * facade; ineligible evidence falls back to the existing packed ranking),
- * uniform heap-parity depth, TS kernel, no aligned-summary skipping.
+ * Workstream K group ranking over the packed lane. Default: DISABLED
+ * (opt-in; enable with `enabled: true`). The group path preserves exact
+ * production rows and engages only on packed-eligible ordinary searches
+ * (ineligible evidence falls back to the existing packed ranking), uniform
+ * heap-parity depth, TS kernel, no aligned-summary skipping. It ships
+ * opt-in because the always-computed direct-body-occurrence attestation
+ * costs ~45µs/candidate on the packed lane (production packed ranking
+ * never computes it) — at 25k docs that regresses common-term shapes
+ * ~5x until the packed session carries an occurrence column (report §18).
  * Unsupported shapes (full-scan/custom retrievers, weighted retrieval,
  * diagnostics/explain, complete-interpretation) never enter the group path.
  */
 export interface GroupRankingOptions {
-  /** Group path on/off for eligible searches. Default true. */
+  /** Group path on/off for eligible searches. Default false. */
   enabled?: boolean;
   /** Certified retain-proof depth instead of uniform heap-parity. Default false. */
   certified?: boolean;

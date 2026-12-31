@@ -185,7 +185,7 @@ export function resolvePublicRetriever(
 
 function validateGroupRanking(value: unknown): Required<GroupRankingOptions> {
   const defaults: Required<GroupRankingOptions> = {
-    enabled: true,
+    enabled: false,
     certified: false,
     wasm: false,
     alignedSummaries: false,

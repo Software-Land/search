@@ -72,9 +72,9 @@ describe("group wiring differential (group-on vs group-off, full rows)", () => {
       ...adversarialQuerySet(),
     ];
     off = await makeEngine(docs, { enabled: false });
-    on = await makeEngine(docs, undefined);
-    certified = await makeEngine(docs, { certified: true });
-    wasm = await makeEngine(docs, { wasm: true });
+    on = await makeEngine(docs, { enabled: true });
+    certified = await makeEngine(docs, { enabled: true, certified: true });
+    wasm = await makeEngine(docs, { enabled: true, wasm: true });
   });
 
   test("uniform group rows equal production rows on every query", () => {
