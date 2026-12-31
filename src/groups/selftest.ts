@@ -15,9 +15,15 @@ import { GroupSession } from "./groupSession.js";
 import { groupSearchOverFacts } from "./groupSearch.js";
 import { verifyRelationshipSplit } from "./groupRelationships.js";
 import {
-  buildBlockDiscovery, boundFactsForBlock, discoverBlocks, chooseDiscoveryPath,
+  BLOCK_SIZE, buildBlockDiscovery, boundFactsForBlock, discoverBlocks, chooseDiscoveryPath,
   type DiscoveryAssumptions, type DiscoveryDoc,
 } from "./retrievalDiscovery.js";
+import { wasmKernelOrNull, wasmKernelStatus } from "./kernel/wasm.js";
+import { buildAlignedBlockDiscovery, boundAlignedFacts } from "./alignedDiscovery.js";
+import { buildIndex } from "../indexing/indexDocuments.js";
+import { analyzeQuery } from "../query/analyze.js";
+import { extractFeatures } from "../features/features.js";
+import { morphology } from "../index.js";
 import { classifyDirect } from "../features/features.js";
 import { compareConstraint, isEquivalentRecallBodyOnly } from "../ranking/constraints.js";
 import { isWeakSingleTokenBodyPack } from "../ranking/rankTieBreak.js";
@@ -92,6 +98,10 @@ function kernelSigKey(factsRow: number[]): string {
 }
 
 /** Brute-force member-wise oracle for certified ranking (test-side). */
+function forEachMemberSafe(table: GroupTable, g: number, out: number[]): void {
+  for (let i = 0; i < (table.groupLength[g] as number); i++) out.push(memberAt(table, g, i));
+}
+
 function bruteRequiredRows(
   table: GroupTable,
   compare: (a: number, b: number) => number,
@@ -1248,6 +1258,198 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
           trialsWithSkipped >= 200 && skippedTotal > 0,
           `trialsWithSkipped=${trialsWithSkipped}/${TRIALS} skipped=${skippedTotal}/${matchesTotal}`);
       }
+    }
+    // (13) Phase 5 WASM kernel differential (>=1000 tuples incl band edges,
+    // builder equivalence, bitmap ops; clean skip when unavailable).
+    {
+      const wk = wasmKernelOrNull();
+      const st = wasmKernelStatus();
+      if (!wk) {
+        check("wasm kernel unavailable — TS fallback active (differential skipped cleanly)", true,
+          `abi=${st.abiVersion} built=${st.built}`);
+      } else {
+        const rngW = mulberry(1357);
+        const edgeVals = [0, 1, 4999, 5000, 6666, 6667, 7999, 8000, 9990, 9999, 10000];
+        const pickW = <T,>(arr: readonly T[]): T => arr[Math.floor(rngW() * arr.length)] as T;
+        const mkTuple = (): number[] => {
+          const r = base();
+          r[F.QUERY_COVERAGE_MILLI] = rngW() < 0.5 ? pickW(edgeVals) : Math.floor(rngW() * 10001);
+          r[F.TITLE_COVERAGE_MILLI] = rngW() < 0.5 ? pickW(edgeVals) : Math.floor(rngW() * 10001);
+          r[F.TITLE_PREFIX_QUALITY_MILLI] = rngW() < 0.5 ? pickW(edgeVals) : Math.floor(rngW() * 10001);
+          r[F.BODY_LEXICAL_MILLI] = Math.floor(rngW() * 10001);
+          r[F.LEXICAL_COVERAGE_MILLI] = Math.floor(rngW() * 10001);
+          r[F.BODY_PHRASE_COUNT] = Math.floor(rngW() * 8);
+          r[F.DIRECT_BODY_OCCURRENCE_COUNT] = Math.floor(rngW() * 4);
+          r[F.TYPO_PACKED] = pickW([0, 1, 2, 10, 11, 20, 21, 1000, 1010, 2000, 2010, 2020]);
+          r[F.VERSION_BAND] = Math.floor(rngW() * 3);
+          r[F.CONFIGURED_CLASS] = Math.floor(rngW() * 3);
+          r[F.RELATIONSHIP_STRENGTH_MILLI] = Math.floor(rngW() * 10001);
+          r[F.TITLE_TOKEN_COUNT] = Math.floor(rngW() * 40);
+          r[F.CONTEXTUAL_PREFIX_MILLI] = Math.floor(rngW() * 10001);
+          r[F.WEAK_PACK_ELIGIBLE] = rngW() < 0.5 ? 1 : 0;
+          r[F.EQUIVALENT_BODY_ONLY] = rngW() < 0.4 ? 1 : 0;
+          r[F.EQUIVALENT_RECALL_OCCURRENCE_COUNT] = Math.floor(rngW() * 6);
+          r[F.RETRIEVAL_SCORE_MILLI] = Math.floor(rngW() * 10001);
+          r[F.FLAGS] = Math.floor(rngW() * 0x400000);
+          r[F.RELEVANCE_KIND] = rngW() < 0.2 ? 1 : 0;
+          return r;
+        };
+        const TUPLES = 1500;
+        let mism = 0;
+        let firstMism = "";
+        const outA = new Uint32Array(4);
+        const outB = new Uint32Array(4);
+        for (let i = 0; i < TUPLES; i++) {
+          const row = mkTuple();
+          const facts = Int32Array.from(row);
+          const failW = (what: string) => { mism++; if (!firstMism) firstMism = `tuple=${i} ${what} row=${row.join(",")}`; };
+          if ((wk.hashFacts(facts, 0) >>> 0) !== (tsKernel.hashFacts(facts, 0) >>> 0)) failW("hashFacts");
+          if ((wk.hashRetrieval(facts, 0) >>> 0) !== (tsKernel.hashRetrieval(facts, 0) >>> 0)) failW("hashRetrieval");
+          wk.signatureKey128(facts, 0, outA, 0);
+          tsKernel.signatureKey128(facts, 0, outB, 0);
+          if (outA.join() !== outB.join()) failW("signatureKey128");
+          const sw = wk.scoreQ6FromFacts(facts, 0);
+          const ss = tsKernel.scoreQ6FromFacts(facts, 0);
+          if (sw !== ss) failW(`scoreQ6 wasm=${sw} ts=${ss}`);
+        }
+        // Pairwise compareWithinScore on random pairs.
+        {
+          const rowsP = Array.from({ length: 64 }, () => mkTuple());
+          const factsP = factsFor(rowsP);
+          for (let i = 0; i < 500; i++) {
+            const a = Math.floor(rngW() * 64), b = Math.floor(rngW() * 64);
+            const sa = tsKernel.scoreQ6FromFacts(factsP, a), sb = tsKernel.scoreQ6FromFacts(factsP, b);
+            const cw = wk.compareWithinScore(factsP, a, sa, a, factsP, b, sb, b);
+            const cs = tsKernel.compareWithinScore(factsP, a, sa, a, factsP, b, sb, b);
+            if (cw !== cs) { mism++; if (!firstMism) firstMism = `compare pair ${a},${b} wasm=${cw} ts=${cs}`; }
+          }
+        }
+        check(`wasm kernel differential: ${TUPLES} tuples (hash/sig/score) + 500 compares, 0 mismatches`,
+          mism === 0, `mismatches=${mism} first=${firstMism} abi=${st.abiVersion}`);
+        // Builder equivalence (5000 slots / 200 patterns, shuffled ordinals).
+        {
+          const patterns = Array.from({ length: 200 }, () => mkTuple());
+          const N = 5000;
+          const rowsB: number[][] = [];
+          const ordsB = new Int32Array(N);
+          for (let i = 0; i < N; i++) { rowsB.push(patterns[Math.floor(rngW() * 200)] as number[]); ordsB[i] = i; }
+          for (let i = N - 1; i > 0; i--) { const j = Math.floor(rngW() * (i + 1)); const t = ordsB[i] as number; ordsB[i] = ordsB[j] as number; ordsB[j] = t; }
+          const factsB = factsFor(rowsB);
+          const tabTs = buildQueryGroups(factsB, ordsB, N);
+          const tabW = buildQueryGroups(factsB, ordsB, N, wk);
+          let eq = tabTs.groupCount === tabW.groupCount && tabTs.signatureCount === tabW.signatureCount &&
+            tabTs.featureFacts.length === tabW.featureFacts.length;
+          if (eq) for (let i = 0; i < tabTs.featureFacts.length; i++) if (tabTs.featureFacts[i] !== tabW.featureFacts[i]) { eq = false; break; }
+          if (eq) for (let g = 0; g < tabTs.groupCount; g++) {
+            if (tabTs.groupSignature[g] !== tabW.groupSignature[g]) { eq = false; break; }
+            const ma: number[] = [], mb: number[] = [];
+            forEachMemberSafe(tabTs, g, ma); forEachMemberSafe(tabW, g, mb);
+            if (ma.join() !== mb.join()) { eq = false; break; }
+          }
+          check("wasm builder equivalence: 5000 slots byte-identical groups/members/facts",
+            eq, `groups=${tabTs.groupCount} sigs=${tabTs.signatureCount}`);
+        }
+        // Bitmap word ops.
+        if (wk.wordsOrInto && wk.wordsPopcount && wk.wordsFirstSet) {
+          const W = 1024;
+          const a = new Uint32Array(W), b = new Uint32Array(W), dst = new Uint32Array(W);
+          for (let i = 0; i < W; i++) { a[i] = Math.floor(rngW() * 2 ** 32) >>> 0; b[i] = Math.floor(rngW() * 2 ** 32) >>> 0; }
+          dst.set(b); // wordsOrInto semantics: dst |= src
+          wk.wordsOrInto(dst, 0, a, 0, W);
+          let orOk = true;
+          for (let i = 0; i < W; i++) if ((dst[i] as number) !== (((a[i] as number) | (b[i] as number)) >>> 0)) { orOk = false; break; }
+          const pcW = wk.wordsPopcount(a, 0, W);
+          const pcSet = wk.wordsPopcount(dst, 7, W - 7);
+          let pcManual = 0; for (let i = 0; i < W; i++) { let x = a[i] as number; while (x) { pcManual += x & 1; x >>>= 1; } }
+          const startBit = Math.floor(rngW() * W * 32);
+          const fsW = wk.wordsFirstSet(a, W, startBit);
+          let fsManual = -1;
+          for (let bit = startBit; bit < W * 32; bit++) { if (((a[bit >> 5] as number) >>> (bit & 31)) & 1) { fsManual = bit; break; } }
+          check("wasm bitmap ops: OR/popcount/firstSet == manual",
+            orOk && pcW === pcManual && fsW === fsManual,
+            `orOk=${orOk} popcount=${pcW}/${pcManual} firstSet=${fsW}/${fsManual}`);
+        } else {
+          check("wasm bitmap ops present", false, "wordsOrInto/wordsPopcount/wordsFirstSet missing");
+        }
+        // Invalid tuple fails closed (negative occurrence).
+        {
+          const bad = base(); bad[F.DIRECT_BODY_OCCURRENCE_COUNT] = -1;
+          const factsBad = factsFor([base(), bad]);
+          let threw = "";
+          try { buildQueryGroups(factsBad, new Int32Array([0, 1]), 2, wk); } catch (e) { threw = String(e); }
+          check("wasm builder rejects invalid tuple (negative occurrence)", threw.length > 0, threw.slice(0, 120));
+        }
+      }
+    }
+    // (14) Phase 5 analyzer-aligned summaries vs literal summaries on a real
+    // production-analyzed corpus: bound violations (aligned expect 0,
+    // literal expect >0 on morphology), bytes/block + build cost reported.
+    {
+      const schema14 = { title: { type: "text", role: "title" }, body: { type: "text", role: "body" } } as never;
+      const plugins14 = [morphology()];
+      const rng14 = mulberry(777);
+      const vocab14 = ["search", "index", "document", "query", "rank", "network", "protocol", "evidence", "ranking", "retrieval", "token", "lemma", "title", "body", "system", "guide", "manual", "reference", "version", "release", "client", "server", "session", "cache", "memory", "compile", "lexical", "graph", "edge", "source"];
+      const titleTpl = ["searching indexes", "the search index", "indexed documents", "search engines handbook", "document retrieval systems", "network protocols", "ranking evidence", "morphology equivalence", "searched indexes archive", "indexing web documents", "search index internals", "retrieving documents efficiently"];
+      const bodyTpl = ["searching indexes documents the search index retrieved documents searched indexing", "network protocols and ranking evidence for document retrieval systems", "indexes searched documents while searching retrieves indexed evidence", "the manual describes protocol versions and client session caching"];
+      const docs14: Array<{ id: string; title: string; body: string }> = [];
+      for (let i = 0; i < 600; i++) {
+        const tpl = i % 10 === 0;
+        const title = tpl ? `${titleTpl[Math.floor(rng14() * titleTpl.length)] as string} ${Math.floor(rng14() * 90 + 10)}` : Array.from({ length: 4 }, () => vocab14[Math.floor(rng14() * vocab14.length)]).join(" ");
+        const body = tpl ? (bodyTpl[Math.floor(rng14() * bodyTpl.length)] as string) : Array.from({ length: 40 }, () => vocab14[Math.floor(rng14() * vocab14.length)]).join(" ");
+        docs14.push({ id: `d${i}`, title, body });
+      }
+      const live = buildIndex(docs14 as never, schema14, plugins14 as never);
+      const analyzed = live.documents.map((d, i) => ({
+        ordinal: i, titleTokens: d.titleTokens, titleLemmas: d.titleLemmas,
+        bodyTokens: d.bodyTokens, bodyLemmas: d.bodyLemmas,
+        nonStopTitleCount: d.nonStopTitle.length,
+      }));
+      const tA = performance.now();
+      const alignedIdx = buildAlignedBlockDiscovery(analyzed);
+      const alignedBuildMs = performance.now() - tA;
+      const litDocs: DiscoveryDoc[] = docs14.map((d, i) => ({
+        ordinal: i,
+        titleTokens: d.title.toLowerCase().split(/\s+/).filter(Boolean),
+        bodyTokens: d.body.toLowerCase().split(/\s+/).filter(Boolean),
+      }));
+      const tL = performance.now();
+      const litIdx = buildBlockDiscovery(litDocs);
+      const litBuildMs = performance.now() - tL;
+      const assumptionsAll: DiscoveryAssumptions = { completeLiterals: true, noConfiguredConcepts: true, noVersionTokens: true, noShortLiteral: true };
+      const queries14 = ["search index", "searching indexes", "the search index", "indexed document", "search engines", "network protocols", "ranking evidence", "document retrieval", "search", "indexing documents", "morphology equivalence", "searched indexes"];
+      let pairs = 0, alignedViol = 0, litViol = 0, alignedNull = 0, litNull = 0;
+      let firstAV = "", firstLV = "";
+      for (const q of queries14) {
+        const aq = analyzeQuery(q, { plugins: plugins14 as never });
+        const concepts: string[][] = aq.concepts.map((c) => [...c.forms]);
+        if (concepts.length === 0) continue;
+        const qTerms = q.toLowerCase().split(/\s+/).filter(Boolean);
+        for (let i = 0; i < live.documents.length; i++) {
+          const doc = live.documents[i] as (typeof live.documents)[number];
+          const fv = extractFeatures(aq as never, doc as never, { retrievalScore: 0, relationship: null });
+          const copy = { ...fv, standaloneRecallScore: 0, topicalRecallScore: 0, equivalentRecallScore: 0, configuredPrefixRecallScore: 0, configuredFormEvidence: 0 } as FeatureVector;
+          const prodQ6 = Math.round(Number(scoreFeatures(copy as never).toFixed(6)) * 1e6);
+          const block = Math.floor(i / BLOCK_SIZE);
+          const bA = boundAlignedFacts(alignedIdx, concepts, concepts.length, block);
+          if (bA === null) alignedNull++;
+          else if (bA.scoreQ6 < prodQ6) { alignedViol++; if (!firstAV) firstAV = `q="${q}" doc=${i} bound=${bA.scoreQ6} prod=${prodQ6}`; }
+          const bL = boundFactsForBlock(litIdx, qTerms, block, assumptionsAll);
+          if (bL === null) litNull++;
+          else if (bL.scoreQ6 < prodQ6) { litViol++; if (!firstLV) firstLV = `q="${q}" doc=${i} bound=${bL.scoreQ6} prod=${prodQ6}`; }
+          pairs++;
+        }
+      }
+      const bytesPerBlockA = alignedIdx.bytesUsed / Math.max(1, alignedIdx.blockCount);
+      const bytesPerBlockL = litIdx.bytesUsed / Math.max(1, litIdx.blockCount);
+      check("aligned summaries: 0 bound violations on production-analyzed corpus (>=300 pairs)",
+        alignedViol === 0 && pairs >= 300,
+        `pairs=${pairs} alignedViol=${alignedViol} first=${firstAV} nulls=${alignedNull}`);
+      check("literal summaries violate on same corpus (morphology blind spot reproduced)",
+        litViol > 0,
+        `litViol=${litViol} first=${firstLV} pairs=${pairs} nulls=${litNull}`);
+      check("summary sizes/build costs reported (aligned vs literal bytes/block)",
+        Number.isFinite(bytesPerBlockA) && Number.isFinite(bytesPerBlockL),
+        `aligned bytes/blk=${Math.round(bytesPerBlockA)} buildMs=${alignedBuildMs.toFixed(1)} keys=${alignedIdx.keyCount}; literal bytes/blk=${Math.round(bytesPerBlockL)} buildMs=${litBuildMs.toFixed(1)}`);
     }
     // (12) Session fail-closed + AbortSignal (review §5b/5c).
     {

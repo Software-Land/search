@@ -26,6 +26,11 @@ import { planBodyPostingPruning } from "../retrieval/exactBlockSkip.js";
 import { buildCorpusGroups } from "./corpusGroups.js";
 import { buildOrdinalRuns, buildSequenceRuns, representativeSkipOverRuns, runStats, type PostingList } from "./evidenceRuns.js";
 import { buildQueryGroups, buildQueryGroupsMap } from "./queryGroups.js";
+import { wasmKernelOrNull, wasmKernelStatus } from "./kernel/wasm.js";
+import { tsKernel } from "./kernel/kernel.js";
+import { buildAlignedBlockDiscovery } from "./alignedDiscovery.js";
+import { buildBlockDiscovery } from "./retrievalDiscovery.js";
+import { buildIndex } from "../indexing/indexDocuments.js";
 import { packEvidenceInputs, producerEligibility, type GroupEvidenceInput } from "./groupEvidence.js";
 import { computeRetainProof } from "./groupPruning.js";
 import { extractFeatures } from "../features/features.js";
@@ -723,12 +728,98 @@ async function profilePhase4(): Promise<AnyRec> {
 }
 
 
+async function profilePhase5(): Promise<AnyRec> {
+  const wk = wasmKernelOrNull();
+  const status = wasmKernelStatus();
+  const out: AnyRec = { wasmAvailable: wk !== null, abiVersion: status.abiVersion, built: status.built };
+  if (!wk) { out.note = "wasm unavailable; TS fallback only"; return out; }
+  // --- Builder TS vs WASM at 400k slots, 1% and 20% distinct patterns.
+  const rng5 = mulberry5(20261231);
+  const mkRow5 = (): number[] => {
+    const r = new Array(EVIDENCE_FACT_COUNT).fill(0);
+    r[F.QUERY_COVERAGE_MILLI] = Math.floor(rng5() * 10001);
+    r[F.TITLE_COVERAGE_MILLI] = Math.floor(rng5() * 10001);
+    r[F.BODY_LEXICAL_MILLI] = Math.floor(rng5() * 10001);
+    r[F.BODY_PHRASE_COUNT] = Math.floor(rng5() * 6);
+    r[F.DIRECT_BODY_OCCURRENCE_COUNT] = Math.floor(rng5() * 3);
+    r[F.TITLE_TOKEN_COUNT] = 5;
+    r[F.RETRIEVAL_SCORE_MILLI] = Math.floor(rng5() * 10001);
+    return r;
+  };
+  const N5 = 400_000;
+  const ords5 = new Int32Array(N5);
+  for (let i = 0; i < N5; i++) ords5[i] = i;
+  const builderRows: AnyRec[] = [];
+  for (const distinct of [4_000, 80_000]) {
+    const patterns = Array.from({ length: distinct }, () => mkRow5());
+    const facts = new Int32Array(N5 * EVIDENCE_FACT_COUNT);
+    for (let i = 0; i < N5; i++) facts.set(patterns[Math.floor(rng5() * distinct)] as number[], i * EVIDENCE_FACT_COUNT);
+    const medTs = medianOfSamples(() => { buildQueryGroups(facts, ords5, N5, tsKernel); }, 5, 1);
+    const medW = medianOfSamples(() => { buildQueryGroups(facts, ords5, N5, wk); }, 5, 1);
+    const tsMs = p50(medTs), wMs = p50(medW);
+    builderRows.push({ distinct, distinctPct: distinct / N5, tsMs, wasmMs: wMs, ratio: tsMs / Math.max(1e-9, wMs) });
+  }
+  out.builder400k = builderRows;
+  // --- Bitmap word ops: OR two term bitmaps + popcount, 100k and 1M docs.
+  const bitmapRows: AnyRec[] = [];
+  for (const docs of [100_000, 1_000_000]) {
+    const W = Math.ceil(docs / 32);
+    const a = new Uint32Array(W), b = new Uint32Array(W), dst = new Uint32Array(W);
+    for (let i = 0; i < W; i++) { a[i] = Math.floor(rng5() * 2 ** 32) >>> 0; b[i] = Math.floor(rng5() * 2 ** 32) >>> 0; }
+    const iters = docs <= 100_000 ? 200 : 20;
+    const medTs = medianOfSamples(() => {
+      for (let k = 0; k < iters; k++) { let pc = 0; for (let i = 0; i < W; i++) { const v = (a[i] as number) | (b[i] as number); dst[i] = v; let x = v; while (x) { pc += x & 1; x >>>= 1; } } if (pc === -1) cons.log(pc); }
+    }, 3, 1);
+    const dstW = new Uint32Array(b);
+    const medW = medianOfSamples(() => {
+      for (let k = 0; k < iters; k++) { wk.wordsOrInto!(dstW, 0, a, 0, W); const pc = wk.wordsPopcount!(dstW, 0, W); if (pc === -1) cons.log(pc); }
+    }, 3, 1);
+    const tsMs = p50(medTs), wMs = p50(medW);
+    bitmapRows.push({ docs, words: W, iters, tsMs, wasmMs: wMs, ratio: tsMs / Math.max(1e-9, wMs) });
+  }
+  out.bitmapOps = bitmapRows;
+  // --- Aligned vs literal summary build at 25k real mixed corpus.
+  {
+    const docs = mixedCorpus(25_000);
+    const plugins = [morphology()];
+    const t0 = performance.now();
+    const live = buildIndex(docs as never, SCHEMA as never, plugins as never);
+    const analyzedMs = performance.now() - t0;
+    const analyzed = live.documents.map((d, i) => ({
+      ordinal: i, titleTokens: d.titleTokens, titleLemmas: d.titleLemmas,
+      bodyTokens: d.bodyTokens, bodyLemmas: d.bodyLemmas,
+      nonStopTitleCount: d.nonStopTitle.length,
+    }));
+    const tA = performance.now();
+    const alignedIdx = buildAlignedBlockDiscovery(analyzed);
+    const alignedMs = performance.now() - tA;
+    const tokenize5 = (x: string): string[] => x.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    const tL = performance.now();
+    const litIdx = buildBlockDiscovery(docs.map((d, i) => ({
+      ordinal: i, titleTokens: tokenize5(String(d.title ?? "")), bodyTokens: tokenize5(String(d.body ?? "")), related: false,
+    })));
+    const litMs = performance.now() - tL;
+    out.summaries25k = {
+      analyzedBuildMs: analyzedMs,
+      aligned: { buildMs: alignedMs, bytesUsed: alignedIdx.bytesUsed, bytesPerDoc: alignedIdx.bytesUsed / 25_000, bytesPerBlock: alignedIdx.bytesUsed / Math.max(1, alignedIdx.blockCount), keyCount: alignedIdx.keyCount, blockCount: alignedIdx.blockCount },
+      literal: { buildMs: litMs, bytesUsed: litIdx.bytesUsed, bytesPerDoc: litIdx.bytesUsed / 25_000, bytesPerBlock: litIdx.bytesUsed / Math.max(1, litIdx.blockCount), blockCount: litIdx.blockCount },
+    };
+  }
+  return out;
+}
+
+function mulberry5(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+
 export async function runProfile(): Promise<AnyRec> {
   const iterations = Number(argVal("iterations", "15"));
   const sizes = argVal("sizes", "5000,25000").split(",").map(Number).filter(Boolean);
   const report: AnyRec = {
     node: proc?.argv[0] ?? "unknown",
-    selftest: hasFlag("phase3-only") ? undefined : runSelfTest(),
+    selftest: hasFlag("phase3-only") || hasFlag("phase5-only") ? undefined : runSelfTest(),
     sizes: {},
   };
   if (hasFlag("phase3-only")) {
@@ -737,6 +828,10 @@ export async function runProfile(): Promise<AnyRec> {
   }
   if (hasFlag("phase4-only")) {
     report.phase4 = await profilePhase4();
+    return report;
+  }
+  if (hasFlag("phase5-only")) {
+    report.phase5 = await profilePhase5();
     return report;
   }
   if (!hasFlag("synthetic-only")) {

@@ -253,6 +253,24 @@ export type GroupKernel = {
   signatureKey128: typeof signatureKey128;
   scoreQ6FromFacts: typeof scoreQ6FromFacts;
   compareWithinScore: typeof compareWithinScore;
+  /** Optional chunked WASM builder (Phase 5). Absent => TS loop in queryGroups. */
+  beginBuild?: (facts: Int32Array) => WasmBuildSession;
+  /** Optional WASM bitmap word ops (discovery scaffolding). Absent => TS loops. */
+  wordsOrInto?: (dst: Uint32Array, dstOffWords: number, src: Uint32Array, srcOffWords: number, wordCount: number) => void;
+  wordsPopcount?: (words: Uint32Array, startWord: number, wordCount: number) => number;
+  wordsFirstSet?: (words: Uint32Array, wordCount: number, startBit: number) => number;
+};
+
+/** Chunked builder session (WASM). chunk() returns the next unprocessed slot. */
+export type WasmBuildSession = {
+  chunk: (slots: number) => number;
+  finish: () => {
+    slotFeature: Int32Array;
+    reps: number[];
+    featureCount: number;
+    probes: number;
+    retrievalHashes: Uint32Array;
+  };
 };
 
 export const tsKernel: GroupKernel = {

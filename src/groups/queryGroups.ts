@@ -76,7 +76,26 @@ function buildQueryGroupsImpl(
   const featureByHash = useTyped ? null : new Map<number, number[]>();
   let hashProbes: number | undefined;
 
-  for (let s = 0; s < slots; s++) {
+  // Phase 5: optional WASM chunked builder (kernel.beginBuild). Same
+  // semantics as the TS loop below (validation, first-occurrence feature
+  // ids, full-tuple equality); chunked so AbortSignal is checked between
+  // bounded-work calls. Falls through to the TS loop when absent.
+  let wasmUsed = false;
+  if (useTyped && kernel.beginBuild) {
+    const session = kernel.beginBuild(facts);
+    let nextSlot = 0;
+    while (nextSlot < slots) {
+      throwIfAborted(signal);
+      nextSlot = session.chunk(8192);
+    }
+    const fin = session.finish();
+    for (const rep of fin.reps) featureSlotRep.push(rep);
+    slotFeature.set(fin.slotFeature);
+    for (const h of fin.retrievalHashes) retrievalHashes.add(h);
+    hashProbes = fin.probes;
+    wasmUsed = true;
+  }
+  for (let s = 0; !wasmUsed && s < slots; s++) {
     if ((s & 8191) === 0) throwIfAborted(signal);
     const base = s * EVIDENCE_FACT_COUNT;
     const occ = facts[base + F.DIRECT_BODY_OCCURRENCE_COUNT] as number;
