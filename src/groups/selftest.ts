@@ -175,6 +175,24 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
   const t2 = buildQueryGroups(factsFor(rows2), new Int32Array([7, 8, 9]), 100);
   check("range encoding for contiguous [7,8,9]", t2.groupEncoding[0] === 0 && collectMembers(t2, 0).join() === "7,8,9");
 
+  // 2b. Bitmap encoding domain is candidate SLOTS, not ordinals: with
+  // corpus-scale sparse ordinals the bitmap must still round-trip exactly
+  // (regression: ordinal-indexed bits overflowed the slot-sized pool).
+  {
+    const shared = base();
+    const rowsB: number[][] = [];
+    const ordsB: number[] = [];
+    for (let i = 0; i < 80; i++) { rowsB.push(shared.slice()); ordsB.push(5000 + i * 37); }
+    const other = base(); other[F.BODY_PHRASE_COUNT] = 9;
+    rowsB.push(other); ordsB.push(999999);
+    const tB = buildQueryGroups(factsFor(rowsB), Int32Array.from(ordsB), rowsB.length);
+    const got = collectMembers(tB, 0).slice().sort((x, y) => x - y);
+    const want = ordsB.slice(0, 80).sort((x, y) => x - y);
+    check("bitmap round-trip with sparse corpus ordinals (slot domain)",
+      tB.stats.bitmaps >= 1 && got.join() === want.join(),
+      `bitmaps=${tB.stats.bitmaps} got=${got.length} want=${want.length}`);
+  }
+
   // 3. Corpus groups: exact only.
   const cg = buildCorpusGroups([
     { ordinal: 0, titleIds: [1, 2], bodyIds: [3, 4] },

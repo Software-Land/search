@@ -209,8 +209,16 @@ function buildQueryGroupsImpl(
   const signatureCount = signatureKeysList.length / 4;
 
   // Members per feature set (builder-transient), then packed encoding choice.
+  // Ordinal lists drive range/slice encodings; slot lists drive bitmaps
+  // (bitmap domain is candidate slots, pool sized ceil(docCount/32) words —
+  // indexing it by ordinal overflows/corrupts at corpus scale).
   const membersPerFeature: number[][] = Array.from({ length: featureCount }, () => []);
-  for (let s = 0; s < slots; s++) (membersPerFeature[slotFeature[s] as number] as number[]).push(ordinals[s] as number);
+  const slotMembersPerFeature: number[][] = Array.from({ length: featureCount }, () => []);
+  for (let s = 0; s < slots; s++) {
+    const fid = slotFeature[s] as number;
+    (membersPerFeature[fid] as number[]).push(ordinals[s] as number);
+    (slotMembersPerFeature[fid] as number[]).push(s);
+  }
 
   let ranges = 0, bitmaps = 0, slices = 0;
   let membersTotal = 0, bitmapWords = 0;
@@ -275,9 +283,11 @@ function buildQueryGroupsImpl(
     } else if (encodings[fid] === 2) {
       // offsets[fid] is already a WORD offset into bitmapPool (cumulative
       // bitmapWords); do not scale again — the reader uses it verbatim.
+      // Bits are SLOT indices (see members fill above); the reader maps
+      // slot -> ordinal through docOrdinals.
       const base = offsets[fid] as number;
-      for (const ord of membersPerFeature[fid] as number[]) {
-        bitmapPool[base + ((ord / 32) | 0)] = (bitmapPool[base + ((ord / 32) | 0)] as number) | (1 << (ord % 32));
+      for (const slot of slotMembersPerFeature[fid] as number[]) {
+        bitmapPool[base + ((slot / 32) | 0)] = (bitmapPool[base + ((slot / 32) | 0)] as number) | (1 << (slot % 32));
       }
     }
   }
@@ -358,13 +368,15 @@ export function forEachMember(table: GroupTable, groupId: number, visit: (ordina
   } else if (enc === 1) {
     for (let i = 0; i < len; i++) visit(table.members[off + i] as number);
   } else {
+    // Bitmap domain = candidate slots (builder); map slot -> ordinal.
     const words = Math.ceil(table.docCount / 32);
     const base = off; // word offset into bitmapPool, stored unscaled
     for (let wi = 0; wi < words; wi++) {
       let word = table.bitmapPool[base + wi] as number;
       while (word) {
         const bit = word & -word ? 31 - Math.clz32(word & -word) : 0;
-        visit(wi * 32 + bit);
+        const slot = wi * 32 + bit;
+        if (slot < table.docOrdinals.length) visit(table.docOrdinals[slot] as number);
         word &= word - 1;
       }
     }
