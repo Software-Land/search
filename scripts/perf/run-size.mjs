@@ -23,7 +23,7 @@
 import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
-import { writeFileSync, renameSync, readFileSync } from "node:fs";
+import { writeFileSync, renameSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import {
@@ -90,6 +90,9 @@ async function main() {
   if (!Number.isInteger(size) || size <= 0 || !outPath) {
     throw new Error("--size (positive int) and --out are required");
   }
+  // Remove any previous run's report up front: the failure handler's
+  // keep-existing check can then only ever see this run's own writes.
+  try { rmSync(outPath, { force: true }); } catch { /* best effort */ }
   const seed = Number(values.seed) >>> 0;
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const distRoot = values["dist-root"]
