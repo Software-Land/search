@@ -35,9 +35,14 @@ export function mulberry32(seed) {
 }
 
 function zipfIndex(rng, n, s = 1.15) {
-  const x = rng();
-  const inv = (1 - x) ** (-1 / (s - 1)) - 1;
-  return Math.min(n - 1, Math.max(0, Math.floor(inv) % n));
+  // Inverse-CDF Pareto ranks are unbounded; reject draws past the
+  // vocabulary so the finite sample stays Zipf rather than wrapping.
+  for (;;) {
+    const x = rng();
+    const inv = (1 - x) ** (-1 / (s - 1)) - 1;
+    const rank = Math.floor(inv);
+    if (rank >= 0 && rank < n) return rank;
+  }
 }
 
 const BASE_VOCAB = [
