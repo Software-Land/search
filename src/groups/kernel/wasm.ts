@@ -91,6 +91,11 @@ function nextPow2(v: number): number {
 class WasmKernelImpl implements GroupKernel {
   readonly compareWithinScore = compareWithinScore;
   private readonly ex: WasmExports;
+  /** Interleave guard: one instance shares linear-memory scratch between
+   *  builder sessions and bitmap staging; overlapping use would corrupt
+   *  silently, so bitmap ops throw while a build session is active (and a
+   *  second build session cannot start until finish()). */
+  private buildActive = false;
 
   constructor(exports_: WasmExports) {
     this.ex = exports_;
@@ -147,6 +152,8 @@ class WasmKernelImpl implements GroupKernel {
   }
 
   beginBuild(facts: Int32Array): WasmBuildSession {
+    if (this.buildActive) throw new Error("wasm kernel: build session already active (shared linear memory; call finish() first)");
+    this.buildActive = true;
     const slots = Math.floor(facts.length / EVIDENCE_FACT_COUNT);
     const cap = nextPow2(Math.max(16, slots * 2));
     const factsBytes = facts.byteLength;
@@ -177,6 +184,7 @@ class WasmKernelImpl implements GroupKernel {
       );
       if (ret < 0) {
         const bad = -ret - 2;
+        this.buildActive = false;
         throw new Error(
           `invalid fact tuple at slot ${bad}: negative occurrence/equivOcc or order facts not in {0,1} (wasm builder validation)`,
         );
@@ -185,6 +193,7 @@ class WasmKernelImpl implements GroupKernel {
       return next;
     };
     const finish = () => {
+      this.buildActive = false;
       const view = this.i32View();
       const featureCount = view[OUT_OFF / 4] as number;
       const probes = view[OUT_OFF / 4 + 1] as number;
@@ -198,6 +207,7 @@ class WasmKernelImpl implements GroupKernel {
   }
 
   wordsOrInto(dst: Uint32Array, dstOffWords: number, src: Uint32Array, srcOffWords: number, wordCount: number): void {
+    if (this.buildActive) throw new Error("wasm kernel: bitmap op during active build session (shared linear memory)");
     // Stage src in A, dst in B (chunked at 64K words), OR in wasm, copy back.
     let done = 0;
     while (done < wordCount) {
@@ -212,6 +222,7 @@ class WasmKernelImpl implements GroupKernel {
   }
 
   wordsPopcount(words: Uint32Array, startWord: number, wordCount: number): number {
+    if (this.buildActive) throw new Error("wasm kernel: bitmap op during active build session (shared linear memory)");
     let total = 0;
     let done = 0;
     while (done < wordCount) {
@@ -225,6 +236,7 @@ class WasmKernelImpl implements GroupKernel {
   }
 
   wordsFirstSet(words: Uint32Array, wordCount: number, startBit: number): number {
+    if (this.buildActive) throw new Error("wasm kernel: bitmap op during active build session (shared linear memory)");
     // Per-chunk relative start: an absolute startBit inside a later chunk
     // must not let earlier chunks (searched from 0) return early bits.
     let doneWords = 0;

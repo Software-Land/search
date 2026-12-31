@@ -24,6 +24,14 @@
  * production-only matching path will show up as bound violations in the
  * self-test trials (block 14) — that measurement is the point.
  *
+ * Round-3 re-review (report §16) falsified the bound on configured-key,
+ * typo, and stub/prefix shapes. The bound API now takes EXPLICIT query
+ * signals (`AlignedBoundSignals`, derived by `signalsFromAnalyzedQuery`
+ * from production `AnalyzedQuery`): configured-class bound term, typo
+ * tier (vocabulary widening + max typo bonus), and stub/prefix presence
+ * (prefix widening over the index vocabulary). A null signal field (or a
+ * missing signals object) fails closed — signals are never defaulted.
+ *
  * Alignment is BY CONSTRUCTION (the builder consumes production analyzed
  * streams from a compiled index); there is no caller attestation. The
  * residual fail-closed rules are INTERNAL and derived from the query
@@ -150,6 +158,139 @@ function internalFormRisk(form: string): boolean {
   return false;
 }
 
+
+export type AlignedBoundSignals = {
+  /** Max configured-class bonus applicable to this query (0 = none possible,
+   *  2 = key-in-title possible). Null = unknown → fail-closed. */
+  configuredClass: 0 | 1 | 2 | null;
+  /** Max production typo tier (fv units: 2 = edit-1, 1 = edit-2/repeat). Null → fail-closed. */
+  typoTier: 0 | 1 | 2 | null;
+  /** Any stub/prefix-form token in the query. Null → fail-closed. */
+  stubPresent: boolean | null;
+};
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length, n = b.length;
+  if (Math.abs(m - n) > 2) return 3;
+  let prev = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    const cur = new Array<number>(n + 1);
+    cur[0] = i;
+    let rowMin = cur[0] as number;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min((prev[j] as number) + 1, (cur[j - 1] as number) + 1, (prev[j - 1] as number) + cost);
+      if ((cur[j] as number) < rowMin) rowMin = cur[j] as number;
+    }
+    if (rowMin > 2) return 3;
+    prev = cur;
+  }
+  return prev[n] as number;
+}
+
+/**
+ * Derive bound signals from a production AnalyzedQuery (structural subset).
+ * Total derivation or null per field — never a defaulted guess: a field is
+ * determinable only when the analyzed-query shape actually carries the
+ * evidence (tokens/concepts arrays, configured-span fields).
+ */
+export function signalsFromAnalyzedQuery(aq: {
+  tokens?: readonly { surface?: string; surfaceNormalized?: string; completedToken?: string; sources?: readonly string[] }[] | null;
+  concepts?: readonly { kind?: string }[] | null;
+  configuredSequenceIntent?: unknown;
+  configuredSpans?: readonly unknown[] | null;
+  configuredPrefixSpans?: readonly unknown[] | null;
+  prefixCompletion?: { completedToken?: string | null } | null;
+}, vocab?: ReadonlySet<string> | Iterable<string>): AlignedBoundSignals {
+  const tokens = aq?.tokens;
+  if (!Array.isArray(tokens)) return { configuredClass: null, typoTier: null, stubPresent: null };
+  const concepts = aq.concepts;
+  const confFieldsPresent =
+    aq.configuredSequenceIntent !== undefined || aq.configuredSpans !== undefined || aq.configuredPrefixSpans !== undefined;
+  const confEvidence =
+    aq.configuredSequenceIntent != null ||
+    (Array.isArray(aq.configuredSpans) && aq.configuredSpans.length > 0) ||
+    (Array.isArray(aq.configuredPrefixSpans) && aq.configuredPrefixSpans.length > 0) ||
+    (Array.isArray(concepts) && concepts.some((c) => c?.kind === "configured-concept"));
+  const configuredClass: 0 | 1 | 2 | null = confEvidence ? 2 : confFieldsPresent || Array.isArray(concepts) ? 0 : null;
+  let typoTier: 0 | 1 | 2 = 0;
+  let typoDeterminable = Array.isArray(tokens);
+  let stubPresent: boolean | null = aq.prefixCompletion != null && aq.prefixCompletion.completedToken != null;
+  const vocabSet: ReadonlySet<string> | null =
+    vocab == null ? null : vocab instanceof Set ? vocab : new Set(vocab);
+  for (const t of tokens) {
+    const surf = t?.surface;
+    const norm = t?.surfaceNormalized;
+    if (typeof surf === "string" && typeof norm === "string" && norm !== surf && surf.length > 0) {
+      const d = levenshtein(surf, norm);
+      typoTier = Math.max(typoTier, d <= 1 ? 2 : 1) as 0 | 1 | 2;
+    }
+    if (Array.isArray(t?.sources) && t.sources.includes("repeat-collapse")) typoTier = Math.max(typoTier, 1) as 0 | 1 | 2;
+    const comp = t?.completedToken;
+    if (typeof surf === "string" && typeof comp === "string" && comp.length > surf.length && comp.startsWith(surf)) stubPresent = true;
+  }
+  if (stubPresent === false && vocabSet !== null) {
+    // A stub token is a surface that is not itself a vocabulary word but
+    // prefixes one (production prefix-form matching credits such tokens
+    // regardless of unique completion). Without vocab this is undetectable
+    // → null (fail-closed) rather than a defaulted false.
+    stubPresent = false;
+    for (const t of tokens) {
+      const surf = t?.surface;
+      if (typeof surf !== "string" || surf.length < 3 || vocabSet.has(surf)) continue;
+      for (const w of vocabSet) if (w.length > surf.length && w.startsWith(surf)) { stubPresent = true; break; }
+      if (stubPresent) break;
+    }
+  } else if (stubPresent === false && vocabSet === null) {
+    stubPresent = null;
+  }
+  // Production typo bonus is DOC-dependent: any title token within edit
+  // distance 2 of a query token earns it (fv tier 2 = lev1, 1 = lev2).
+  // The sound signal is therefore the max tier ACHIEVABLE against the
+  // corpus vocabulary. Without vocab, only repair evidence is
+  // determinable; no-repair + no-vocab → unknown (null), never 0.
+  if (vocabSet !== null) {
+    const seenTok = new Set<string>();
+    for (const t of tokens) {
+      const tok = t?.normalized ?? t?.surfaceNormalized ?? t?.surface;
+      if (typeof tok !== "string" || tok.length === 0 || seenTok.has(tok)) continue;
+      seenTok.add(tok);
+      for (const w of vocabSet) {
+        if (w === tok || Math.abs(w.length - tok.length) > 2) continue;
+        const d = levenshtein(w, tok);
+        if (d === 1) { typoTier = 2; break; }
+        if (d === 2) typoTier = Math.max(typoTier, 1) as 0 | 1 | 2;
+      }
+      if (typoTier === 2) break;
+    }
+  } else if (typoTier === 0) {
+    typoDeterminable = false;
+  }
+  return { configuredClass, typoTier: typoDeterminable ? typoTier : null, stubPresent };
+}
+
+const expansionCache = new WeakMap<AlignedDiscoveryIndex, Map<string, string[]>>();
+
+/** Vocabulary-widened keys for one token: itself, plus (stub) keys it prefixes,
+ *  plus (typo) keys within edit distance 2. Overestimate = sound for a bound. */
+function expandedKeys(index: AlignedDiscoveryIndex, tok: string, stub: boolean, typoTier: number): string[] {
+  if (!stub && typoTier === 0) return [tok];
+  let perIndex = expansionCache.get(index);
+  if (!perIndex) { perIndex = new Map(); expansionCache.set(index, perIndex); }
+  const cacheKey = `${stub ? 1 : 0}:${typoTier}:${tok}`;
+  const hit = perIndex.get(cacheKey);
+  if (hit) return hit;
+  const out = new Set<string>([tok]);
+  for (const k of index.terms.keys()) {
+    if (stub && k.length > tok.length && k.startsWith(tok)) out.add(k);
+    else if (typoTier > 0 && k !== tok && Math.abs(k.length - tok.length) <= 2 && levenshtein(k, tok) <= 2) out.add(k);
+  }
+  const arr = [...out];
+  perIndex.set(cacheKey, arr);
+  return arr;
+}
+
 /**
  * Optimistic bound tuple for one block under analyzer-aligned semantics.
  * `concepts` = per-concept expanded form lists (production forms bag);
@@ -162,11 +303,24 @@ export function boundAlignedFacts(
   concepts: readonly (readonly string[])[],
   queryTokenCount: number,
   block: number,
+  signals: AlignedBoundSignals,
  ): BlockBound | null {
+  // Explicit signals required: any unknown signal fails closed (never defaulted).
+  if (!signals || signals.configuredClass === null || signals.typoTier === null || signals.stubPresent === null) return null;
   if (block < 0 || block >= index.blockCount || concepts.length === 0) return null;
+  // Sub-token split (configured form-sequences like "transport layer security"
+  // arrive as one forms-bag string; production credits the token sequence).
+  const conceptForms: Array<Array<{ toks: string[]; len: number }>> = [];
   for (const forms of concepts) {
     if (forms.length === 0) return null;
-    for (const form of forms) if (internalFormRisk(form)) return null;
+    const perForm: Array<{ toks: string[]; len: number }> = [];
+    for (const form of forms) {
+      const toks = form.split(/\s+/).filter(Boolean);
+      if (toks.length === 0) return null;
+      for (const tok of toks) if (internalFormRisk(tok)) return null;
+      perForm.push({ toks, len: form.length });
+    }
+    conceptForms.push(perForm);
   }
   const nC = concepts.length;
   const minNonStop = Math.max(1, index.blockMinNonStopTitle[block] as number);
@@ -176,26 +330,36 @@ export function boundAlignedFacts(
   let occUpper = 0;
   let minMaxBodyTf = Number.POSITIVE_INFINITY;
   let matchedCharsUpper = 0, totalChars = 0;
-  for (const forms of concepts) {
-    let cTitle = 0, cBody = 0, cMaxBody = 0, cMaxLen = 0;
-    for (const form of forms) {
-      const td = index.terms.get(form);
-      if (form.length > cMaxLen) cMaxLen = form.length;
-      if (!td) continue;
-      const tt = td.maxTitleTf[block] as number;
-      const bt = td.maxBodyTf[block] as number;
-      const st = td.maxSummaryTf[block] as number;
-      if (st > 0) summaryPresent = true;
-      if (tt > 0) cTitle = Math.max(cTitle, tt);
-      if (bt > 0) cBody = Math.max(cBody, bt);
-      titleMatchUpper += tt;
-      occUpper += bt;
-      if (bt > cMaxBody) cMaxBody = bt;
+  for (const forms of conceptForms) {
+    let cTitle = false, cBody = false, cMaxBody = 0, cMaxLen = 0;
+    for (const { toks, len } of forms) {
+      if (len > cMaxLen) cMaxLen = len;
+      let formTitle = true, formBody = false;
+      for (const tok of toks) {
+        let tMax = 0, bMax = 0;
+        for (const k of expandedKeys(index, tok, signals.stubPresent, signals.typoTier)) {
+          const td = index.terms.get(k);
+          if (!td) continue;
+          const tt = td.maxTitleTf[block] as number;
+          const bt = td.maxBodyTf[block] as number;
+          const st = td.maxSummaryTf[block] as number;
+          if (st > 0) summaryPresent = true;
+          if (tt > tMax) tMax = tt;
+          if (bt > bMax) bMax = bt;
+          titleMatchUpper += tt;
+          occUpper += bt;
+        }
+        if (tMax === 0) formTitle = false;
+        if (bMax > 0) formBody = true;
+        if (bMax > cMaxBody) cMaxBody = bMax;
+      }
+      if (formTitle) cTitle = true;
+      if (formBody) cBody = true;
     }
     totalChars += cMaxLen;
-    if (cTitle > 0) { titleConcepts++; matchedCharsUpper += cMaxLen; }
-    if (cBody > 0) bodyConcepts++;
-    if (cTitle > 0 || cBody > 0) eitherConcepts++;
+    if (cTitle) { titleConcepts++; matchedCharsUpper += cMaxLen; }
+    if (cBody) bodyConcepts++;
+    if (cTitle || cBody) eitherConcepts++;
     if (cMaxBody < minMaxBodyTf) minMaxBodyTf = cMaxBody;
   }
   if (!Number.isFinite(minMaxBodyTf)) minMaxBodyTf = 0;
@@ -228,17 +392,24 @@ export function boundAlignedFacts(
   facts[F.LEXICAL_COVERAGE_MILLI] = Math.round((eitherConcepts / nC) * 10000);
   facts[F.BODY_PHRASE_COUNT] = nC >= 2 ? minMaxBodyTf : 0;
   facts[F.DIRECT_BODY_OCCURRENCE_COUNT] = occUpper;
-  facts[F.PHRASE_ADJACENCY_Q4] = nC >= 2 && bodyConcepts === nC ? 4 : 0;
+  // Phrase adjacency credit can come from a title phrase match as well as
+  // body coverage (production phraseAdjacency from titlePhraseFrequency).
+  facts[F.PHRASE_ADJACENCY_Q4] =
+    (nC >= 2 && (bodyConcepts === nC || titleConcepts === nC)) || (signals.configuredClass > 0 && titlePresent) ? 4 : 0;
+  // Typo bonus bounded by the signal tier (fv units: tier*10 → +0.35M/tier).
+  facts[F.TYPO_PACKED] = signals.typoTier > 0 ? signals.typoTier * 10 : 0;
   facts[F.TITLE_TOKEN_COUNT] = Math.min(0xffff, minNonStop);
   facts[F.CONTEXTUAL_PREFIX_MILLI] = titlePresent ? 10000 : 0;
   // Configured-form evidence (fact 21) bounded optimistically at max when
   // any form is present in the block (sound overestimate); other
   // score-only facts 18-20/22/23 bound at 0 (packed lane); order facts
   // 24-26 at 0 (score-irrelevant).
-  if (titlePresent || bodyPresent || summaryPresent) {
+  // Configured-class bound term comes from the explicit signal (never
+  // defaulted): fact = signal value; form evidence optimistic at max only
+  // when a configured match is possible and some form is present.
+  if (signals.configuredClass > 0 && (titlePresent || bodyPresent || summaryPresent)) {
+    facts[F.CONFIGURED_CLASS] = signals.configuredClass;
     facts[F.CONFIGURED_FORM_EVIDENCE_MILLI] = 10000;
-    // Configured-class bonus (form/key-in-title) bounded at its maximum.
-    facts[F.CONFIGURED_CLASS] = 2;
   }
   const scoreQ6 = scoreQ6FromFacts(facts, 0);
   const signatureKey = new Uint32Array(4);

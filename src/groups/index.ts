@@ -22,6 +22,7 @@ export * from "./groupRanking.js";
 export * from "./groupIndex.js";
 export * from "./groupSession.js";
 export * from "./groupSearch.js";
+export * from "./packedAdapter.js";
 // retrievalDiscovery is PROFILE-ONLY internal (re-review @d3e0ba8: bitmap
 // NO-GO). discoverBlocks/boundFactsForBlock are deliberately NOT exported
 // here — summary-based skipping must stay unreachable from search paths

@@ -28,8 +28,8 @@ import { buildOrdinalRuns, buildSequenceRuns, representativeSkipOverRuns, runSta
 import { buildQueryGroups, buildQueryGroupsMap } from "./queryGroups.js";
 import { wasmKernelOrNull, wasmKernelStatus } from "./kernel/wasm.js";
 import { tsKernel } from "./kernel/kernel.js";
-import { buildAlignedBlockDiscovery } from "./alignedDiscovery.js";
-import { buildBlockDiscovery } from "./retrievalDiscovery.js";
+import { buildAlignedBlockDiscovery, boundAlignedFacts, signalsFromAnalyzedQuery } from "./alignedDiscovery.js";
+import { BLOCK_SIZE, buildBlockDiscovery } from "./retrievalDiscovery.js";
 import { buildIndex } from "../indexing/indexDocuments.js";
 import { packEvidenceInputs, producerEligibility, type GroupEvidenceInput } from "./groupEvidence.js";
 import { computeRetainProof } from "./groupPruning.js";
@@ -814,12 +814,68 @@ function mulberry5(seed: number): () => number {
 }
 
 
+async function profilePhase6(): Promise<AnyRec> {
+  const { scoreFeatures } = await import("../ranking/rank.js");
+  const docs = mixedCorpus(25_000);
+  const plugins = [morphology(), compileConfiguredConceptPlugin({ configuredConcepts: [{ key: "tls", aliases: [["transport", "layer", "security"]] }, { key: "ide", aliases: [["integrated", "development", "environment"]] }] })];
+  const live = buildIndex(docs as never, SCHEMA as never, plugins as never);
+  const tA = performance.now();
+  const alignedIdx = buildAlignedBlockDiscovery(live.documents.map((d, i) => ({
+    ordinal: i, titleTokens: d.titleTokens, titleLemmas: d.titleLemmas,
+    bodyTokens: d.bodyTokens, bodyLemmas: d.bodyLemmas,
+    summaryTokens: d.summaryTokens, summaryLemmas: d.summaryLemmas,
+    nonStopTitleCount: d.nonStopTitle.length,
+  })));
+  const buildMs = performance.now() - tA;
+  const lexicon = [...live.surfaceVocabulary];
+  const queries = ["tls", "searh index", "sear ind", "transport layer security", "tls protocol", "search index", "searching indexes", "network", "version 2.0 search", "go search"];
+  const rows: AnyRec[] = [];
+  for (const q of queries) {
+    const aq = analyzeQuery(q, { plugins: plugins as never, lexicon: lexicon as never, prefixLexicon: lexicon as never });
+    const signals = signalsFromAnalyzedQuery(aq as never, live.surfaceVocabulary as never);
+    const concepts: string[][] = aq.concepts.map((c) => [...c.forms]);
+    const prod: number[] = new Array(live.documents.length);
+    for (let i = 0; i < live.documents.length; i++) {
+      const doc = live.documents[i] as never;
+      const fv = extractFeatures(aq as never, doc, { retrievalScore: 0, relationship: null });
+      prod[i] = Math.round(Number(scoreFeatures(fv as never).toFixed(6)) * 1e6);
+    }
+    const sorted = [...prod].sort((a, b) => b - a);
+    const threshold = sorted[Math.min(99, sorted.length - 1)] ?? 0;
+    let violations = 0, nulls = 0, skippedBlocks = 0;
+    const firstViol: AnyRec[] = [];
+    const blockBounds: Array<number | null> = [];
+    for (let b = 0; b < alignedIdx.blockCount; b++) {
+      const bd = boundAlignedFacts(alignedIdx, concepts, concepts.length, b, signals);
+      blockBounds.push(bd ? bd.scoreQ6 : null);
+      if (bd !== null && bd.scoreQ6 < threshold) skippedBlocks++;
+    }
+    for (let i = 0; i < live.documents.length; i++) {
+      const bd = blockBounds[Math.floor(i / BLOCK_SIZE)] ?? null;
+      if (bd === null) nulls++;
+      else if (bd < (prod[i] as number)) {
+        violations++;
+        if (firstViol.length < 2) firstViol.push({ doc: i, bound: bd, prod: prod[i] });
+      }
+    }
+    rows.push({
+      query: q, signals, concepts: concepts.length,
+      violations, pairs: live.documents.length, nullBoundDocs: nulls,
+      thresholdRank100: threshold,
+      skippedBlocks, totalBlocks: alignedIdx.blockCount,
+      skipRate: alignedIdx.blockCount ? skippedBlocks / alignedIdx.blockCount : 0,
+      firstViolations: firstViol,
+    });
+  }
+  return { docs: 25_000, alignedBytes: alignedIdx.bytesUsed, alignedBuildMs: buildMs, blockCount: alignedIdx.blockCount, rows };
+}
+
 export async function runProfile(): Promise<AnyRec> {
   const iterations = Number(argVal("iterations", "15"));
   const sizes = argVal("sizes", "5000,25000").split(",").map(Number).filter(Boolean);
   const report: AnyRec = {
     node: proc?.argv[0] ?? "unknown",
-    selftest: hasFlag("phase3-only") || hasFlag("phase5-only") ? undefined : runSelfTest(),
+    selftest: hasFlag("phase3-only") || hasFlag("phase5-only") || hasFlag("phase6-only") ? undefined : runSelfTest(),
     sizes: {},
   };
   if (hasFlag("phase3-only")) {
@@ -832,6 +888,10 @@ export async function runProfile(): Promise<AnyRec> {
   }
   if (hasFlag("phase5-only")) {
     report.phase5 = await profilePhase5();
+    return report;
+  }
+  if (hasFlag("phase6-only")) {
+    report.phase6 = await profilePhase6();
     return report;
   }
   if (!hasFlag("synthetic-only")) {

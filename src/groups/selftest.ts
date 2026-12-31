@@ -19,7 +19,9 @@ import {
   type DiscoveryAssumptions, type DiscoveryDoc,
 } from "./retrievalDiscovery.js";
 import { wasmKernelOrNull, wasmKernelStatus } from "./kernel/wasm.js";
-import { buildAlignedBlockDiscovery, boundAlignedFacts } from "./alignedDiscovery.js";
+import { buildAlignedBlockDiscovery, boundAlignedFacts, signalsFromAnalyzedQuery } from "./alignedDiscovery.js";
+import { adaptPackedLane } from "./packedAdapter.js";
+import { compileConfiguredConceptPlugin } from "../relationships/configuredConcepts.js";
 import { buildIndex } from "../indexing/indexDocuments.js";
 import { analyzeQuery } from "../query/analyze.js";
 import { extractFeatures } from "../features/features.js";
@@ -1384,6 +1386,17 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
         } else {
           check("wasm bitmap ops present", false, "wordsOrInto/wordsPopcount/wordsFirstSet missing");
         }
+        // Interleave guard: bitmap op during active build session throws.
+        {
+          let guardThrew = "";
+          const sess = wk.beginBuild!(new Int32Array(EVIDENCE_FACT_COUNT));
+          try { wk.wordsOrInto!(new Uint32Array(4), 0, new Uint32Array(4), 0, 4); } catch (e) { guardThrew = String(e); }
+          sess.finish();
+          let okAfter = true;
+          try { wk.wordsOrInto!(new Uint32Array(4), 0, new Uint32Array(4), 0, 4); } catch { okAfter = false; }
+          check("wasm interleave guard: bitmap op throws during build session, works after finish",
+            guardThrew.includes("active build session") && okAfter, guardThrew.slice(0, 100));
+        }
         // Invalid tuple fails closed (negative occurrence).
         {
           const bad = base(); bad[F.DIRECT_BODY_OCCURRENCE_COUNT] = -1;
@@ -1444,7 +1457,7 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
           const copy = { ...fv, standaloneRecallScore: 0, topicalRecallScore: 0, equivalentRecallScore: 0, configuredPrefixRecallScore: 0, configuredFormEvidence: 0 } as FeatureVector;
           const prodQ6 = Math.round(Number(scoreFeatures(copy as never).toFixed(6)) * 1e6);
           const block = Math.floor(i / BLOCK_SIZE);
-          const bA = boundAlignedFacts(alignedIdx, concepts, concepts.length, block);
+          const bA = boundAlignedFacts(alignedIdx, concepts, concepts.length, block, signalsFromAnalyzedQuery(aq as never, live.surfaceVocabulary as never));
           if (bA === null) alignedNull++;
           else if (bA.scoreQ6 < prodQ6) { alignedViol++; if (!firstAV) firstAV = `q="${q}" doc=${i} bound=${bA.scoreQ6} prod=${prodQ6}`; }
           const bL = boundFactsForBlock(litIdx, qTerms, block, assumptionsAll);
@@ -1466,7 +1479,7 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
         const sparseIdx = buildAlignedBlockDiscovery([
           { ordinal: 5000, titleTokens: ["search"], titleLemmas: [], bodyTokens: [], bodyLemmas: [], nonStopTitleCount: 1 },
         ] as never);
-        const sparseBound = boundAlignedFacts(sparseIdx, [["search"]], 1, Math.floor(5000 / BLOCK_SIZE));
+        const sparseBound = boundAlignedFacts(sparseIdx, [["search"]], 1, Math.floor(5000 / BLOCK_SIZE), { configuredClass: 0, typoTier: 0, stubPresent: false });
         check("aligned builder sizes blocks by max ordinal (sparse ordinals not dropped)",
           sparseIdx.blockCount > Math.floor(5000 / BLOCK_SIZE) && sparseBound !== null,
           `blocks=${sparseIdx.blockCount} bound=${sparseBound ? sparseBound.scoreQ6 : "null"}`);
@@ -1474,6 +1487,245 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       check("summary sizes/build costs reported (aligned vs literal bytes/block)",
         Number.isFinite(bytesPerBlockA) && Number.isFinite(bytesPerBlockL),
         `aligned bytes/blk=${Math.round(bytesPerBlockA)} buildMs=${alignedBuildMs.toFixed(1)} keys=${alignedIdx.keyCount}; literal bytes/blk=${Math.round(bytesPerBlockL)} buildMs=${litBuildMs.toFixed(1)}`);
+    }
+    // (16) Phase 6 aligned bound with explicit signals (round-3 §16):
+    // configured-key / typo / stub shapes must now bound soundly (0 violations)
+    // via signalsFromAnalyzedQuery; unknown signals fail closed (null).
+    {
+      const schema16 = { title: { type: "text", role: "title" }, body: { type: "text", role: "body" } } as never;
+      const plugins16 = [morphology(), compileConfiguredConceptPlugin({ configuredConcepts: [{ key: "tls", aliases: [["transport", "layer", "security"]] }] })];
+      const rng16 = mulberry(424242);
+      const vocab16 = ["search", "index", "document", "network", "protocol", "security", "transport", "layer", "client", "server", "session", "handshake", "certificate", "encryption", "rank", "evidence", "guide", "manual"];
+      const titleTpl16 = ["tls transport layer security", "tls protocol", "search index", "searching indexes", "the search index", "network security handbook", "indexed documents"];
+      const docs16: Array<{ id: string; title: string; body: string }> = [];
+      for (let i = 0; i < 400; i++) {
+        const tpl = i % 8 < 3;
+        docs16.push({
+          id: `d${i}`,
+          title: tpl ? (titleTpl16[Math.floor(rng16() * titleTpl16.length)] as string) : Array.from({ length: 4 }, () => vocab16[Math.floor(rng16() * vocab16.length)]).join(" "),
+          body: tpl ? "tls transport layer security search index protocol searching indexes documents" : Array.from({ length: 36 }, () => vocab16[Math.floor(rng16() * vocab16.length)]).join(" "),
+        });
+      }
+      // Filler region (ordinals 400..559): whole trailing blocks carry none of
+      // the query forms, so their bounds must fall below the top score.
+      const filler16 = ["zebra", "xylophone", "quartz", "juniper", "obsidian", "velvet"];
+      for (let i = 400; i < 560; i++) {
+        docs16.push({
+          id: `zz${i}`,
+          title: Array.from({ length: 4 }, () => filler16[Math.floor(rng16() * filler16.length)]).join(" "),
+          body: Array.from({ length: 36 }, () => filler16[Math.floor(rng16() * filler16.length)]).join(" "),
+        });
+      }
+      const live16 = buildIndex(docs16 as never, schema16, plugins16 as never);
+      const analyzed16 = live16.documents.map((d, i) => ({
+        ordinal: i, titleTokens: d.titleTokens, titleLemmas: d.titleLemmas,
+        bodyTokens: d.bodyTokens, bodyLemmas: d.bodyLemmas,
+        summaryTokens: d.summaryTokens, summaryLemmas: d.summaryLemmas,
+        nonStopTitleCount: d.nonStopTitle.length,
+      }));
+      const idx16 = buildAlignedBlockDiscovery(analyzed16);
+      const lex16 = [...live16.surfaceVocabulary];
+      const queries16 = ["tls", "searh index", "sear ind", "search index", "transport layer security", "tls protocol"];
+      let pairs16 = 0, viol16 = 0, skippedBlocks16 = 0, totalBlocks16 = 0;
+      let firstV16 = "";
+      let tlsSigDetail = "";
+      for (const q of queries16) {
+        const aq = analyzeQuery(q, { plugins: plugins16 as never, lexicon: lex16 as never });
+        const signals = signalsFromAnalyzedQuery(aq as never, live16.surfaceVocabulary as never);
+        if (q === "tls") tlsSigDetail = `configuredClass=${signals.configuredClass} typoTier=${signals.typoTier} stub=${signals.stubPresent}`;
+        const concepts16: string[][] = aq.concepts.map((c) => [...c.forms]);
+        if (concepts16.length === 0) continue;
+        const prod16: number[] = [];
+        for (let i = 0; i < live16.documents.length; i++) {
+          const doc = live16.documents[i] as (typeof live16.documents)[number];
+          const fv = extractFeatures(aq as never, doc as never, { retrievalScore: 0, relationship: null });
+          prod16.push(Math.round(Number(scoreFeatures(fv as never).toFixed(6)) * 1e6));
+        }
+        const sorted16 = [...prod16].sort((a, b) => b - a);
+        const threshold16 = sorted16[0] ?? 0;
+        for (let b = 0; b < idx16.blockCount; b++) {
+          totalBlocks16++;
+          const bd = boundAlignedFacts(idx16, concepts16, concepts16.length, b, signals);
+          if (bd !== null && bd.scoreQ6 < threshold16) skippedBlocks16++;
+        }
+        for (let i = 0; i < live16.documents.length; i++) {
+          const block = Math.floor(i / BLOCK_SIZE);
+          const bd = boundAlignedFacts(idx16, concepts16, concepts16.length, block, signals);
+          if (bd !== null && bd.scoreQ6 < (prod16[i] as number)) {
+            viol16++;
+            if (!firstV16) firstV16 = `q="${q}" doc=${i} bound=${bd.scoreQ6} prod=${prod16[i]}`;
+          }
+          pairs16++;
+        }
+      }
+      check("aligned bound 0 violations on reviewer shapes (tls/searh/sear) with signals",
+        viol16 === 0 && pairs16 >= 300,
+        `violations=${viol16} first=${firstV16} pairs=${pairs16} signals(tls)=${tlsSigDetail}`);
+      check("aligned bound non-vacuous: blocks provably below top score skipped",
+        skippedBlocks16 > 0 && totalBlocks16 > 0,
+        `skippedBlocks=${skippedBlocks16}/${totalBlocks16}`);
+      const nullSig = boundAlignedFacts(idx16, [["search"]], 1, 0, { configuredClass: null, typoTier: 0, stubPresent: false });
+      const emptyAq = signalsFromAnalyzedQuery({} as never);
+      check("aligned bound fails closed on unknown signals (never defaulted)",
+        nullSig === null && emptyAq.configuredClass === null && emptyAq.typoTier === null && emptyAq.stubPresent === null,
+        `nullSig=${nullSig} empty=${JSON.stringify(emptyAq)}`);
+    }
+    // (17) Phase 6 integration adapter differential: packed-lane inputs ->
+    // adaptPackedLane (explicit encounter) -> facade vs production rankers.
+    // Mode A/B/C methodology: stamped class half the trials, derived-class
+    // (directClass absent) the other half, shuffled encounter throughout.
+    {
+      const mkFv17 = (over: Partial<FeatureVector> = {}): FeatureVector => ({
+        exactTitleMatch: false, exactTitleTokenMatch: false, typedSurfaceTitleMatch: false,
+        titleCoverage: 0, queryCoverage: 0, titlePrefixQuality: 0, contextualTitlePrefix: false,
+        matchedPrefixTokens: [], activeFinalPrefix: null, completedTitleToken: null,
+        unmatchedTitleTokensAfter: 0, titleSequenceTightness: 0, contextualPrefixQuality: 0,
+        configuredConceptMatch: false,
+        configuredConceptFieldEvidence: { title: false, summary: false, body: false },
+        morphologyMatch: false, typoDistance: 0, versionMatch: false,
+        shortLiteralLeadMatch: false, dottedSpanComponentTitleMatch: false, phraseAdjacency: 0,
+        bodyLexicalMatch: 0, lexicalConceptCoverage: 0, coverageConceptCount: 1,
+        ordinaryEquivalenceBodyMatch: false, titleTokenCount: 5, configuredFormEvidence: 0,
+        configuredFormCoverage: 0, configuredFormBodyMatch: false, canonicalKeyTitle: false,
+        queryTokenCount: 1, normalizedQueryPhrase: "", matchingPhraseKey: null,
+        bodyPhraseCount: 0, bodyPhraseFrequency: 0, titlePhraseFrequency: 0,
+        summaryPhraseFrequency: 0, exactTitleOrSummaryPhrase: false,
+        equivalentRecallBodyOccurrenceCount: 0, directBodyOccurrenceCount: 0,
+        relationshipStrength: 0, relationshipType: null, relationshipSourceId: null,
+        retrievalScore: 0, relevanceKind: "direct", directClass: "none",
+        ...over,
+      });
+      const hit17 = (fv: FeatureVector, ord: number) => ({
+        document: { id: `d${String(ord).padStart(4, "0")}` },
+        features: fv,
+        retrievalSources: [],
+        score: Number(scoreFeatures(fv).toFixed(6)),
+      }) as unknown as Parameters<typeof rankCandidates>[0][number];
+      const inputOf17 = (fv: FeatureVector, derived: boolean): GroupEvidenceInput => ({
+        exactTitleMatch: fv.exactTitleMatch, exactTitleTokenMatch: fv.exactTitleTokenMatch,
+        typedSurfaceTitleMatch: fv.typedSurfaceTitleMatch, canonicalKeyTitle: fv.canonicalKeyTitle,
+        shortLiteralLeadMatch: fv.shortLiteralLeadMatch, dottedSpanComponentTitleMatch: fv.dottedSpanComponentTitleMatch,
+        exactTitleOrSummaryPhrase: fv.exactTitleOrSummaryPhrase, ordinaryEquivalenceBodyMatch: fv.ordinaryEquivalenceBodyMatch,
+        contextualTitlePrefix: fv.contextualTitlePrefix, standaloneRecallMatch: fv.standaloneRecallMatch,
+        topicalRecallMatch: fv.topicalRecallMatch, equivalentRecallMatch: fv.equivalentRecallMatch,
+        morphologyMatch: fv.morphologyMatch, coverageConceptCount: fv.coverageConceptCount,
+        occurrenceComputed: true, equivalentRecallBodyOccurrenceCount: fv.equivalentRecallBodyOccurrenceCount,
+        configuredFormCoverage: fv.configuredFormCoverage, queryTokenCount: fv.queryTokenCount,
+        topicalRecallTitleMatch: fv.topicalRecallTitleMatch, topicalPrimaryTitleMatch: fv.topicalPrimaryTitleMatch,
+        topicalRecallPhraseMatch: fv.topicalRecallPhraseMatch, equivalentRecallTitleMatch: fv.equivalentRecallTitleMatch,
+        equivalentRecallBodyMatch: fv.equivalentRecallBodyMatch,
+        queryCoverage: fv.queryCoverage, titleCoverage: fv.titleCoverage, titlePrefixQuality: fv.titlePrefixQuality,
+        bodyLexicalMatch: fv.bodyLexicalMatch, lexicalConceptCoverage: fv.lexicalConceptCoverage,
+        bodyPhraseCount: fv.bodyPhraseCount, directBodyOccurrenceCount: fv.directBodyOccurrenceCount ?? 0,
+        phraseAdjacency: fv.phraseAdjacency, typoDistance: fv.typoDistance,
+        versionMatch: ((fv.versionMatch as unknown) === true ? "weak" : fv.versionMatch || false) as never,
+        configuredConceptMatch: fv.configuredConceptMatch as never,
+        relevanceKind: fv.relevanceKind, relationshipStrength: fv.relationshipStrength,
+        titleTokenCount: fv.titleTokenCount, contextualPrefixQuality: fv.contextualPrefixQuality,
+        configuredFormBodyMatch: fv.configuredFormBodyMatch,
+        configuredConceptFieldEvidence: fv.configuredConceptFieldEvidence as never,
+        standaloneRecallScore: fv.standaloneRecallScore ?? 0, topicalRecallScore: fv.topicalRecallScore ?? 0,
+        equivalentRecallScore: fv.equivalentRecallScore ?? 0,
+        configuredPrefixRecallScore: fv.configuredPrefixRecallScore ?? 0,
+        configuredFormEvidence: fv.configuredFormEvidence ?? 0,
+        retrievalScore: fv.retrievalScore ?? 0,
+        ...(derived ? {} : { directClass: fv.directClass }),
+      });
+      const rng17 = mulberry(777777);
+      const pick17 = <T,>(arr: readonly T[]): T => arr[Math.floor(rng17() * arr.length)] as T;
+      const gen17 = (t: number): FeatureVector[] => {
+        const shape = t % 4;
+        const tpls: Array<(i: number) => FeatureVector> =
+          shape === 0 ? [
+            (i) => mkFv17({ bodyLexicalMatch: 0.5, directClass: "weak", retrievalScore: 1, bodyPhraseCount: i % 6, directBodyOccurrenceCount: i % 3 }),
+            (i) => mkFv17({ bodyLexicalMatch: 0.5, directClass: "none", retrievalScore: 1, bodyPhraseCount: (i * 3) % 5 }),
+            (i) => mkFv17({ bodyLexicalMatch: 0.5, directClass: "weak", morphologyMatch: true, retrievalScore: 1, bodyPhraseCount: (i * 2) % 7, directBodyOccurrenceCount: i % 2 }),
+          ] : shape === 1 ? [
+            (i) => mkFv17({ equivalentRecallMatch: true, equivalentRecallBodyMatch: true, equivalentRecallScore: 0.5, retrievalScore: 1, directClass: "weak", equivalentRecallBodyOccurrenceCount: i % 7, directBodyOccurrenceCount: i % 3 }),
+            (i) => mkFv17({ equivalentRecallMatch: true, equivalentRecallTitleMatch: true, equivalentRecallScore: 0.5, retrievalScore: 1, equivalentRecallBodyOccurrenceCount: i % 4 }),
+          ] : shape === 2 ? [
+            (i) => mkFv17({ queryTokenCount: 3, coverageConceptCount: 3, queryCoverage: pick17([0, 0.5, 0.6667, 0.999, 1] as const), titleCoverage: pick17([0, 0.8, 1] as const), bodyLexicalMatch: 0.6667, lexicalConceptCoverage: 1, directClass: "moderate", titleTokenCount: 3, retrievalScore: pick17([0.4999, 0.5004, 1] as const) }),
+            (i) => mkFv17({ queryTokenCount: 3, coverageConceptCount: 3, exactTitleMatch: true, queryCoverage: 1, titleCoverage: 1, bodyLexicalMatch: 0.6667, lexicalConceptCoverage: 1, directClass: "strong", titleTokenCount: 2 + (i % 3), retrievalScore: 1 }),
+          ] : [
+            (i) => mkFv17({ relevanceKind: "related", relationshipStrength: pick17([0.5001, 0.5004, 0.8] as const), bodyLexicalMatch: 0.25, retrievalScore: 1, bodyPhraseCount: i % 3 }),
+            (i) => mkFv17({ bodyLexicalMatch: 0.5, directClass: "weak", retrievalScore: 1, bodyPhraseCount: i % 4 }),
+          ];
+        const fvs: FeatureVector[] = [];
+        for (const tpl of tpls) {
+          const count = 6 + Math.floor(rng17() * 20);
+          for (let i = 0; i < count && fvs.length < 80; i++) fvs.push(tpl(i));
+        }
+        return fvs;
+      };
+      let viol17 = 0, firstV17 = "", skipped17 = 0, trialsSkipped17 = 0, matches17 = 0;
+      const TRIALS17 = 1000;
+      for (let t = 0; t < TRIALS17; t++) {
+        const fvs0 = gen17(t);
+        const derived = t % 2 === 1;
+        const prodFvs = derived ? fvs0.map((fv) => ({ ...fv, directClass: classifyDirect(fv) })) : fvs0;
+        const n = fvs0.length;
+        const fail17 = (what: string) => { viol17++; if (!firstV17) firstV17 = `trial=${t} derived=${derived} ${what}`; };
+        // Encounter = shuffled permutation (production candidate order).
+        const perm = fvs0.map((_, i) => i);
+        for (let i = perm.length - 1; i > 0; i--) { const j = Math.floor(rng17() * (i + 1)); const tmp = perm[i] as number; perm[i] = perm[j] as number; perm[j] = tmp; }
+        const encounterOf = new Int32Array(n);
+        perm.forEach((ord, pos) => { encounterOf[ord] = pos; });
+        // Adapter input array deliberately scrambled (not encounter order).
+        const cands = fvs0.map((fv, ord) => ({
+          input: inputOf17(prodFvs[ord] as FeatureVector, derived),
+          ordinal: ord,
+          encounter: encounterOf[ord] as number,
+        }));
+        for (let i = cands.length - 1; i > 0; i--) { const j = Math.floor(rng17() * (i + 1)); const tmp = cands[i] as never; cands[i] = cands[j] as never; cands[j] = tmp; }
+        let adapted: ReturnType<typeof adaptPackedLane>;
+        try { adapted = adaptPackedLane(cands); } catch (e) { fail17(`adapter threw ${String(e).slice(0, 80)}`); continue; }
+        const anyRelated = fvs0.some((f) => f.relevanceKind === "related");
+        const strategy = (!anyRelated && t % 5 === 4 ? "none" : (t % 3 === 0 ? "hybrid" : "separate")) as "hybrid" | "separate" | "none";
+        const limit = pick17([3, 5, 10] as const);
+        const relatedLimit = pick17([0, 2, 3] as const);
+        const oracleOrder = rankCandidates(perm.map((o) => hit17(prodFvs[o] as FeatureVector, o)))
+          .map((h) => Number(String((h.document as { id: string }).id).slice(1)));
+        const oracleRequired: number[] = [];
+        {
+          let prim = 0, rel2 = 0;
+          for (const ord of oracleOrder) {
+            const related = fvs0[ord]?.relevanceKind === "related";
+            const eligP = strategy === "hybrid" || !related;
+            let req = false;
+            if (eligP && prim < limit) { prim++; req = true; }
+            if (related && rel2 < relatedLimit) { rel2++; req = true; }
+            if (req) oracleRequired.push(ord);
+          }
+        }
+        const tab = buildQueryGroups(adapted.facts, adapted.ordinals, n);
+        const repHit = new Map<number, ReturnType<typeof hit17>>();
+        for (const b of buildSignatureBuckets(tab)) {
+          const repOrd = b.membersEncounter[0] as number;
+          repHit.set(b.sigId, hit17(prodFvs[repOrd] as FeatureVector, repOrd));
+        }
+        const cmpSigs = (a: number, b: number) => compareConstraint(repHit.get(a) as never, repHit.get(b) as never).order;
+        const proof = computeRetainProof(tab, { limit, relatedLimit, strategy });
+        if (!proof.sound) fail17(`proof unsound ${proof.failReason}`);
+        else {
+          const retained = new Set<number>();
+          for (const sr of proof.perSignature) for (const o of sr.retainedOrdinals) retained.add(o);
+          for (const o of oracleRequired) if (!retained.has(o)) fail17(`required ${o} not retained`);
+          if (proof.skippedTotal > 0) trialsSkipped17++;
+          skipped17 += proof.skippedTotal;
+          matches17 += proof.totalMatches;
+        }
+        const uni = rankGrouped(tab, cmpSigs, { limit, relatedLimit, strategy });
+        if (uni.mode !== "uniform") fail17(`facade ${uni.mode}`);
+        else if (uni.requiredOrdinals.join() !== oracleRequired.join()) fail17(`uniform rows differ`);
+        const cert = rankGrouped(tab, cmpSigs, { limit, relatedLimit, strategy, depthMode: "certified", allowCertifiedDepth: true });
+        if (cert.mode !== "certified") fail17(`certified ${cert.mode}`);
+        else if (cert.certified.rows.map((r) => r.ordinal).join() !== oracleRequired.join()) fail17(`certified rows differ`);
+      }
+      check(`adapter differential: ${TRIALS17} trials (derived/stamped x shuffled encounter), 0 violations`,
+        viol17 === 0, `violations=${viol17} first=${firstV17}`);
+      check("adapter differential non-vacuous: skipped>0 trials asserted",
+        trialsSkipped17 >= 200 && skipped17 > 0,
+        `trials=${trialsSkipped17}/${TRIALS17} skipped=${skipped17}/${matches17}`);
     }
     // (12) Session fail-closed + AbortSignal (review §5b/5c).
     {
