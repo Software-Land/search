@@ -6,9 +6,10 @@
  * arrays + binary search, plus a 3-disjoint-segment index for bounded
  * (<= 2 edit) candidate generation. One `VocabLookup` is built per distinct
  * vocabulary scope and reused across queries; scopes are invalidated by
- * source-collection identity + size and by a content hash of plugin
- * `lexicon()` / `lemmaTableKeys()` contributions, so a mutable custom
- * plugin cannot leave stale results behind.
+ * source-collection identity plus a content hash of those collections and
+ * of plugin `lexicon()` / `lemmaTableKeys()` contributions (hashed per
+ * hook), so a mutable custom plugin or in-place vocabulary swap cannot
+ * leave stale results behind.
  *
  * Distinct scopes preserved from the pre-index implementation:
  * - `lex`       title/prefix base words union plugin `lexicon()` (all lengths)
@@ -605,11 +606,11 @@ function hookFingerprintPart(acc: HookFingerprint): string {
 /**
  * Iterate plugin `lexicon()` / `lemmaTableKeys()` contributions once,
  * collecting the words and a content fingerprint (commutative double hash
- * plus counts). Calling the hooks per query matches the legacy cost model
- * for plugin-sized data while making invalidation content-addressed: any
- * added, removed, or swapped word changes the fingerprint. Plugins may
- * additionally expose a `vocabGeneration`/`generation` field, which is
- * folded into the key.
+ * plus counts) per hook. Calling the hooks per query matches the legacy
+ * cost model for plugin-sized data while making invalidation
+ * content-addressed: any added, removed, swapped, or cross-hook moved word
+ * changes the fingerprint. Plugins may additionally expose a
+ * `vocabGeneration`/`generation` field, which is folded into the key.
  */
 function collectPluginVocab(plugins: SearchPlugin[]): CollectedPluginVocab {
   const lexiconWords: unknown[] = [];
@@ -682,16 +683,10 @@ function buildScopes(args: {
 }
 
 /**
- * Collections at or below this size are content-hashed per validation, so
- * even same-size in-place swaps invalidate. Above it, validation is
- * identity + size + generation tag: fully hashing a 500k-term vocabulary
- * per query (~60 ms measured) would cost more than the clones this module
- * exists to eliminate, and index vocabularies are build-time snapshots
- * replaced wholesale on re-index (a new generation). Owners that mutate a
- * large vocabulary in place can bump `vocabGeneration`/`generation`.
+ * Content-hash re-iterable collections so same-size in-place swaps
+ * invalidate cached scopes. Generators and other one-shot iterables stay
+ * identity-keyed: hashing them would consume the iterator.
  */
-const SMALL_COLLECTION_HASH_LIMIT = 4096;
-
 function collectionFingerprint(value: unknown): string {
   if (value == null) return "none";
   if (typeof value === "string") {
@@ -701,8 +696,7 @@ function collectionFingerprint(value: unknown): string {
   const size = iterableSize(value);
   const hashable =
     (value instanceof Set || value instanceof Map || Array.isArray(value)) &&
-    size >= 0 &&
-    size <= SMALL_COLLECTION_HASH_LIMIT;
+    size >= 0;
   if (!hashable) return `obj:${objectId(value)}:${size}`;
   const acc = newHookFingerprint();
   for (const entry of value as Iterable<unknown>) visitHookWord(acc, entry);
@@ -723,12 +717,11 @@ const indexScopeCache = new WeakMap<object, IndexScopeEntry>();
 
 /**
  * Scopes for a built search index, cached on the index object itself and
- * validated per query by collection fingerprint (identity + size, plus a
- * content hash for small collections — see SMALL_COLLECTION_HASH_LIMIT),
- * an optional index generation tag, and the plugin content fingerprint.
- * Re-indexing replaces the index object (and its sets), which misses the
- * cache and rebuilds; in-place mutation detectable by the fingerprint and
- * plugin mutation rebuild as well.
+ * validated per query by collection content fingerprint, an optional index
+ * generation tag, and the plugin content fingerprint. Re-indexing replaces
+ * the index object (and its sets), which misses the cache and rebuilds;
+ * in-place set growth, shrinkage, same-size swaps, and plugin mutation
+ * change the validation inputs and rebuild as well.
  */
 export function resolveIndexVocabScopes(index: SearchIndex, plugins: SearchPlugin[]): QueryVocabScopes {
   const titleSet = index.titleTokenSet;
@@ -781,9 +774,8 @@ const analyzeScopeCache = new Map<string, QueryVocabScopes>();
 
 /**
  * Scopes for a direct `analyzeQuery` call that did not supply prebuilt
- * scopes. Cached by base-collection fingerprint (identity + size, plus a
- * content hash for small collections) and the plugin content fingerprint
- * (bounded cache; fresh array literals simply rebuild).
+ * scopes. Cached by base-collection content fingerprint and the plugin
+ * content fingerprint (bounded cache; fresh array literals simply rebuild).
  * `prefixLexicon == null` keeps the legacy identity `prefix === lex`.
  */
 export function resolveAnalyzeVocabScopes(args: {
