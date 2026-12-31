@@ -16,7 +16,7 @@ function mulberry(seed: number): () => number {
   return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 
-/** Adapter: production FeatureVector (milli-grid values) -> 18 kernel facts. */
+/** Adapter: production FeatureVector (milli-grid values) -> kernel facts. */
 export function fvToFacts(fv: Partial<FeatureVector>): number[] {
   const r = new Array<number>(EVIDENCE_FACT_COUNT).fill(0);
   let flags = 0;
@@ -50,13 +50,19 @@ export function fvToFacts(fv: Partial<FeatureVector>): number[] {
   r[F.BODY_PHRASE_COUNT] = fv.bodyPhraseCount || 0;
   r[F.DIRECT_BODY_OCCURRENCE_COUNT] = typeof fv.directBodyOccurrenceCount === "number" ? fv.directBodyOccurrenceCount : 0;
   r[F.PHRASE_ADJACENCY_Q4] = Math.round((fv.phraseAdjacency || 0) * 4);
-  r[F.TYPO_PACKED] = Math.min(Math.round(fv.typoDistance || 0), 2);
+  r[F.TYPO_PACKED] = Math.min(Math.round(fv.typoDistance || 0), 2) * 10;
   r[F.VERSION_BAND] = fv.versionMatch === "dotted" || fv.versionMatch === "compact-dotted" ? 2 : fv.versionMatch ? 1 : 0;
   r[F.CONFIGURED_CLASS] = fv.configuredConceptMatch === "key-in-title" ? 2 : fv.configuredConceptMatch === "form" ? 1 : 0;
   r[F.RELEVANCE_KIND] = fv.relevanceKind === "related" ? 1 : 0;
   r[F.RELATIONSHIP_STRENGTH_MILLI] = Math.round((fv.relationshipStrength || 0) * 1000);
   r[F.TITLE_TOKEN_COUNT] = fv.titleTokenCount || 0;
   r[F.CONTEXTUAL_PREFIX_MILLI] = Math.round((fv.contextualPrefixQuality || 0) * 1000);
+  r[F.STANDALONE_RECALL_SCORE_MILLI] = Math.round((Number(fv.standaloneRecallScore) || 0) * 1000);
+  r[F.TOPICAL_RECALL_SCORE_MILLI] = Math.round((Number(fv.topicalRecallScore) || 0) * 1000);
+  r[F.EQUIVALENT_RECALL_SCORE_MILLI] = Math.round((Number(fv.equivalentRecallScore) || 0) * 1000);
+  r[F.CONFIGURED_FORM_EVIDENCE_MILLI] = Math.round((fv.configuredFormEvidence || 0) * 1000);
+  r[F.CONFIGURED_PREFIX_RECALL_MILLI] = Math.round((Number(fv.configuredPrefixRecallScore) || 0) * 1000);
+  r[F.RETRIEVAL_SCORE_MILLI] = Math.round((fv.retrievalScore || 0) * 1000);
   return r;
 }
 

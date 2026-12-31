@@ -36,8 +36,12 @@ const proc = (globalThis as unknown as { process?: { argv: string[]; memoryUsage
 const gcFn = (globalThis as unknown as { gc?: () => void }).gc;
 
 function argVal(name: string, fallback: string): string {
-  const hit = proc?.argv.find((a) => a.startsWith(`--${name}=`));
-  return hit ? hit.slice(name.length + 3) : fallback;
+  const argv = proc?.argv ?? [];
+  const eq = argv.find((a) => a.startsWith(`--${name}=`));
+  if (eq) return eq.slice(name.length + 3);
+  const i = argv.indexOf(`--${name}`);
+  if (i >= 0 && i + 1 < argv.length && !(argv[i + 1] as string).startsWith("--")) return argv[i + 1] as string;
+  return fallback;
 }
 function hasFlag(name: string): boolean { return !!proc?.argv.includes(`--${name}`); }
 
@@ -156,7 +160,9 @@ async function profileSize(n: number, iterations: number): Promise<AnyRec> {
       engine.search(query, { limit: 10, relatedLimit: 5 });
       metas.push({ ...(eng.lastSearchMeta as AnyRec) });
     }, iterations, 3);
-    const meta = metas[metas.length - 1] as AnyRec;
+    const order = totalSamples.map((ms, i) => ({ ms, i })).sort((a, b) => a.ms - b.ms);
+    const mid = order[Math.min(order.length - 1, Math.floor(order.length / 2))] as { ms: number; i: number };
+    const meta = (metas[mid.i] ?? metas[metas.length - 1]) as AnyRec;
     const analyzedSamples = medianOfSamples(() => {
       analyzeQuery(query, { plugins, lexicon: index.titleTokenSet, prefixLexicon: index.surfaceVocabulary || index.titleTokenSet });
     }, iterations, 3);

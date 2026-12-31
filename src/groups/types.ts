@@ -28,7 +28,7 @@
  */
 
 /** Number of integer facts in one evidence tuple. Fixed by contract v1. */
-export const EVIDENCE_FACT_COUNT = 18;
+export const EVIDENCE_FACT_COUNT = 24;
 
 export const F = {
   /** Bitmask of query concepts evidenced in title (bit i = concept i). */
@@ -86,6 +86,18 @@ export const F = {
   TITLE_TOKEN_COUNT: 16,
   /** contextualPrefixQuality x 1000 — signature scalar, only read when contextual. */
   CONTEXTUAL_PREFIX_MILLI: 17,
+  /** standaloneRecallScore x 1000. */
+  STANDALONE_RECALL_SCORE_MILLI: 18,
+  /** topicalRecallScore x 1000. */
+  TOPICAL_RECALL_SCORE_MILLI: 19,
+  /** equivalentRecallScore x 1000. */
+  EQUIVALENT_RECALL_SCORE_MILLI: 20,
+  /** configuredFormEvidence x 1000. */
+  CONFIGURED_FORM_EVIDENCE_MILLI: 21,
+  /** configuredPrefixRecallScore x 1000. */
+  CONFIGURED_PREFIX_RECALL_MILLI: 22,
+  /** retrievalScore x 1000. */
+  RETRIEVAL_SCORE_MILLI: 23,
 } as const;
 
 /** Named FLAGS bits (see F.FLAGS). directClass occupies bits 23-24. */

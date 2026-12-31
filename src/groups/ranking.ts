@@ -10,14 +10,14 @@
  * within-order, exactly as rankSparse does. Singleton signature groups
  * interleave one candidate at a time.
  *
- * Member order inside a signature group: feature sets sorted by
- * (scoreQ6 desc, bodyPhraseCount desc, minOrdinal asc), members ascending
- * by ordinal inside a feature set (all members share score/bodyPhrase, so
- * ordinal asc == id asc). This matches compareScoreThenWeakBodyThenId for
- * the facts carried here, except the conditional weak-pack gate, which a
- * production kernel evaluates from flags (see report).
+ * Member order inside a signature group: all members sorted by
+ * (scoreQ6 desc, bodyPhraseCount desc, ordinal asc). Members of one
+ * feature set share score/bodyPhrase, so ordinal asc == id asc. This
+ * matches compareScoreThenWeakBodyThenId for the facts carried here,
+ * except the conditional weak-pack gate, which a production kernel
+ * evaluates from flags (see report).
  */
-import { collectMembers, memberAt, type GroupTable } from "./queryGroups.js";
+import { collectMembers, forEachMember, memberAt, type GroupTable } from "./queryGroups.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 
 export type SignatureComparator = (sigA: number, sigB: number) => number; // <0 A above B
@@ -41,6 +41,23 @@ function bodyPhraseOf(table: GroupTable, fid: number): number {
   return table.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_PHRASE_COUNT] as number;
 }
 
+function ordinalScoreTables(table: GroupTable): { score: Int32Array; phrase: Int32Array } {
+  let maxOrd = table.docCount;
+  for (let g = 0; g < table.groupCount; g++) {
+    forEachMember(table, g, (ord) => { if (ord + 1 > maxOrd) maxOrd = ord + 1; });
+  }
+  const score = new Int32Array(maxOrd);
+  const phrase = new Int32Array(maxOrd);
+  for (let g = 0; g < table.groupCount; g++) {
+    const sc = table.featureScoreQ6[g] as number;
+    const bp = bodyPhraseOf(table, g);
+    forEachMember(table, g, (ord) => {
+      if (ord >= 0 && ord < maxOrd) { score[ord] = sc; phrase[ord] = bp; }
+    });
+  }
+  return { score, phrase };
+}
+
 export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
   const bySig = new Map<number, number[]>();
   for (let g = 0; g < table.groupCount; g++) {
@@ -49,19 +66,20 @@ export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
     if (!arr) { arr = []; bySig.set(sid, arr); }
     arr.push(g);
   }
+  const { score, phrase } = ordinalScoreTables(table);
   const buckets: SigBucket[] = [];
   for (const [sigId, groups] of bySig) {
-    const featSorted = groups.slice().sort((a, b) => {
-      const sa = table.featureScoreQ6[a] as number;
-      const sb = table.featureScoreQ6[b] as number;
-      if (sb !== sa) return sb - sa;
-      const pa = bodyPhraseOf(table, a);
-      const pb = bodyPhraseOf(table, b);
-      if (pb !== pa) return pb - pa;
-      return (table.groupStart[a] as number) - (table.groupStart[b] as number);
-    });
     const members: number[] = [];
-    for (const g of featSorted) members.push(...collectMembers(table, g));
+    for (const g of groups) members.push(...collectMembers(table, g));
+    members.sort((a, b) => {
+      const sa = score[a] as number;
+      const sb = score[b] as number;
+      if (sb !== sa) return sb - sa;
+      const pa = phrase[a] as number;
+      const pb = phrase[b] as number;
+      if (pb !== pa) return pb - pa;
+      return a - b;
+    });
     buckets.push({ sigId, membersSorted: members, cursor: 0 });
   }
   return buckets;
@@ -122,6 +140,7 @@ export function rankGroups(
   limit: number,
 ): RankedGroupOrder {
   const buckets = buildSignatureBuckets(table);
+  const { score: scoreByOrd, phrase: phraseByOrd } = ordinalScoreTables(table);
   const B = buckets.length;
   const edges: number[] = [];
   let bucketCompares = 0;
@@ -161,8 +180,9 @@ export function rankGroups(
     const all: Array<{ ord: number; score: number; bp: number }> = [];
     for (const b of comp) {
       const bk = buckets[b] as SigBucket;
-      const hint = scoreOfOrdinalHint(bk.sigId);
-      for (const ord of bk.membersSorted) all.push({ ord, score: hint.scoreQ6, bp: hint.bodyPhraseCount });
+      for (const ord of bk.membersSorted) {
+        all.push({ ord, score: scoreByOrd[ord] as number, bp: phraseByOrd[ord] as number });
+      }
     }
     all.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
     return { isBlock: true, members: all.map((m) => m.ord), cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
@@ -172,13 +192,11 @@ export function rankGroups(
   const better = (ga: number, gb: number): boolean => {
     const a = supers[ga] as Super; const b = supers[gb] as Super;
     const oa = keyOrd(a); const ob = keyOrd(b);
-    const ha = scoreOfOrdinalHint((a.sigIds[0] as number));
-    const hb = scoreOfOrdinalHint((b.sigIds[0] as number));
+    const sa = scoreByOrd[oa] as number; const sb = scoreByOrd[ob] as number;
+    const pa = phraseByOrd[oa] as number; const pb = phraseByOrd[ob] as number;
     // Within-order at frontier: score desc, bodyPhrase desc, ordinal asc.
-    // (Block heads use their own sorted first member score via bucket hint;
-    // prototype approximation documented in report.)
-    if (hb.scoreQ6 !== ha.scoreQ6) return hb.scoreQ6 < ha.scoreQ6;
-    if (hb.bodyPhraseCount !== ha.bodyPhraseCount) return hb.bodyPhraseCount < ha.bodyPhraseCount;
+    if (sb !== sa) return sb < sa;
+    if (pb !== pa) return pb < pa;
     return oa < ob;
   };
   // Simple frontier selection (prototype): linear scan for best ready supernode.
@@ -553,7 +571,8 @@ export function perSignatureDepths(orderSigIds: Int32Array, limit: number, relat
   let prim = 0, rel = 0;
   for (let i = 0; i < orderSigIds.length; i++) {
     const related = isRelated[i] === 1;
-    if (!related && prim < limit) { prim++; required.add(i); }
+    // Hybrid (default): related rows are primary-eligible.
+    if (prim < limit) { prim++; required.add(i); }
     if (related && rel < relatedLimit) { rel++; required.add(i); }
     if (prim >= limit && rel >= relatedLimit) break;
   }

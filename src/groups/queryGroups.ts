@@ -1,7 +1,7 @@
 /**
  * Per-query evidence grouping (prototype).
  *
- * Input: one evidence tuple per candidate slot (Int32Array, 18 facts) plus
+ * Input: one evidence tuple per candidate slot (Int32Array, EVIDENCE_FACT_COUNT facts) plus
  * the candidate's document ordinal per slot. Ordinals follow sorted ids in
  * this engine, so ordinal order == id order for tie-breaks.
  *
@@ -228,7 +228,7 @@ function buildQueryGroupsImpl(
       const mem = membersPerFeature[fid] as number[];
       members.set(mem, offsets[fid] as number);
     } else if (encodings[fid] === 2) {
-      const base = (offsets[fid] as number) * wordsPerBitmap;
+      const base = offsets[fid] as number;
       for (const ord of membersPerFeature[fid] as number[]) {
         bitmapPool[base + ((ord / 32) | 0)] = (bitmapPool[base + ((ord / 32) | 0)] as number) | (1 << (ord % 32));
       }
@@ -311,7 +311,7 @@ export function forEachMember(table: GroupTable, groupId: number, visit: (ordina
     for (let i = 0; i < len; i++) visit(table.members[off + i] as number);
   } else {
     const words = Math.ceil(table.docCount / 32);
-    const base = off * words;
+    const base = off;
     for (let wi = 0; wi < words; wi++) {
       let word = table.bitmapPool[base + wi] as number;
       while (word) {
