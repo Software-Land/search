@@ -9,6 +9,11 @@
  */
 
 import type { IndexedDocument, SearchIndex } from "../types.js";
+import {
+  buildPackedPositionalFromDocuments,
+  packedAsPositionalIndex,
+  type PackedPositionalIndex,
+} from "./packedPositional.js";
 
 export type PhraseField = "title" | "summary" | "body";
 
@@ -68,9 +73,14 @@ export function buildPositionalIndex(documents: IndexedDocument[]): PositionalIn
 }
 
 export function positionalIndexOf(index: SearchIndex): PositionalIndex {
-  const existing = (index as SearchIndex & { positional?: PositionalIndex }).positional;
-  if (existing) return existing;
-  const built = buildPositionalIndex(index.documents);
-  (index as SearchIndex & { positional?: PositionalIndex }).positional = built;
-  return built;
+  const holder = index as SearchIndex & {
+    positional?: PositionalIndex;
+    packedPositional?: PackedPositionalIndex;
+  };
+  if (holder.positional) return holder.positional;
+  const packed = holder.packedPositional ?? buildPackedPositionalFromDocuments(index.documents);
+  holder.packedPositional = packed;
+  const facade = packedAsPositionalIndex(packed);
+  holder.positional = facade;
+  return facade;
 }

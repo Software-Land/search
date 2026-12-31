@@ -453,6 +453,10 @@ export function compactIndexFromAnalyzed(
   const positional = (index as SearchIndex & { positional?: unknown }).positional;
   if (positional && index.documents.length === next.documents.length) {
     (next as SearchIndex & { positional?: unknown }).positional = positional;
+    const packedPositional = (index as SearchIndex & { packedPositional?: unknown }).packedPositional;
+    if (packedPositional) {
+      (next as SearchIndex & { packedPositional?: unknown }).packedPositional = packedPositional;
+    }
   }
   return next;
 }
