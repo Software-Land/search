@@ -109,10 +109,13 @@ async function main() {
       if (existsSync(childOut)) {
         try { report = JSON.parse(readFileSync(childOut, "utf8")); } catch (e) { parseError = String(e); }
       }
-      // A complete report without an error field is authoritative even if
-      // the child was later killed (e.g. fatal probe after interim write);
-      // exit code/signal are still recorded on the entry.
-      const status = report && !report.error ? "ok" : "failed";
+      // A finished report has no error field and is not the interim write
+      // that marks the no-artifact probe pending. Require a successful
+      // child exit so a heap abort, SIGKILL, or harness timeout after that
+      // interim write is recorded as failed; the interim file is still
+      // attached on the entry for inspection.
+      const probePending = report?.build?.noArtifactProbe?.pending === true;
+      const status = res.code === 0 && report && !report.error && !probePending ? "ok" : "failed";
       const entry = {
         run,
         size,
