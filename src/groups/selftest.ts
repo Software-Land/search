@@ -1474,6 +1474,34 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
         threwNone.includes("related-rows-under-none") && runsAfterNone === 0 && session.active === 0 &&
         threwAbort.length > 0 && session.runs === 0,
         `none=${threwNone.slice(0, 80)} abort=${threwAbort.slice(0, 60)} active=${session.active} runs=${session.runs}`);
+      // Bugbot @70b4706-era findings: non-positive rank limit emits nothing;
+      // groupSearchOverFacts propagates ranking fail-closed (never "grouped").
+      {
+        const rowsL = [base(), base(), base()];
+        const tabL = buildQueryGroups(factsFor(rowsL), new Int32Array([0, 1, 2]), 3);
+        const zero = rankGroups(tabL, () => 0, () => ({ scoreQ6: 0, bodyPhraseCount: 0 }), 0);
+        const neg = rankGroups(tabL, () => 0, () => ({ scoreQ6: 0, bodyPhraseCount: 0 }), -5);
+        check("rankGroups: non-positive limit emits nothing (Bugbot)",
+          zero.ordinals.length === 0 && neg.ordinals.length === 0 && zero.materialized === 0,
+          `zero=${zero.ordinals.length} neg=${neg.ordinals.length}`);
+        const evOk = (related: boolean): GroupEvidenceInput => ({
+          bodyLexicalMatch: 0.5, queryCoverage: 0.5, titleCoverage: 0, titlePrefixQuality: 0,
+          lexicalConceptCoverage: 0, contextualPrefixQuality: 0, configuredFormCoverage: 0,
+          configuredFormEvidence: 0, standaloneRecallScore: 0, topicalRecallScore: 0,
+          equivalentRecallScore: 0, configuredPrefixRecallScore: 0, retrievalScore: 0,
+          bodyPhraseCount: 0, directBodyOccurrenceCount: 2, equivalentRecallBodyOccurrenceCount: 0,
+          titleTokenCount: 5, typoDistance: 0, queryTokenCount: 1, coverageConceptCount: 1,
+          relevanceKind: related ? "related" : "direct", occurrenceComputed: true, relationshipStrength: 0,
+        });
+        const gs = groupSearchOverFacts({
+          evidences: [evOk(false), evOk(true)], masks: [[0, 0], [0, 0]],
+          ordinals: [0, 1], docCount: 2, compareSignatures: () => 0,
+          plan: { limit: 5, relatedLimit: 1, strategy: "none", retainProofEnabled: false },
+        });
+        check("groupSearchOverFacts: ranking fail-closed propagates (never grouped) (Bugbot)",
+          gs.mode === "fail-closed",
+          `mode=${gs.mode}`);
+      }
     }
 
   return { pass: checks.every((c) => c.ok), checks };

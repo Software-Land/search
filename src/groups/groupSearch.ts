@@ -95,6 +95,9 @@ export function groupSearchOverFacts(input: GroupSearchInput): GroupSearchResult
   }
   throwIfAborted(input.plan.signal);
   const ranking = rankGrouped(table, input.compareSignatures, input.plan);
+  if (ranking.mode === "fail-closed") {
+    return { mode: "fail-closed", reasons: ranking.reasons };
+  }
   return {
     mode: "grouped",
     plan,

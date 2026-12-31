@@ -326,6 +326,9 @@ export function rankGroups(
 ): RankedGroupOrder {
   void scoreOfOrdinalHint;
   const buckets = buildSignatureBuckets(table);
+  if (!(limit > 0)) {
+    return { ordinals: [], cycles: [], signatureCount: buckets.length, bucketCompares: 0, materialized: 0 };
+  }
   const ot = ordinalOrderTables(table);
   const B = buckets.length;
   const edges: number[] = [];
