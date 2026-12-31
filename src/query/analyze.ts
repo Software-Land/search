@@ -3,7 +3,6 @@ import {
   collapseTrailingRepeats,
   levenshtein,
   DEFAULT_STOP,
-  allowPrefixMatch,
   spokenSignificantSymbolTokens,
 } from "../text/text.js";
 import { isAllDigitToken, extractDottedSpans } from "../text/versionForms.js";
@@ -16,6 +15,11 @@ import {
 } from "./analyzeRepair.js";
 import { canonicalLexicalTokensFromQuery } from "../text/lexicalNormalize.js";
 import { bindMorphologyDerivedEquivalences } from "./synonyms.js";
+import {
+  VocabLookup,
+  resolveAnalyzeVocabScopes,
+  type QueryVocabScopes,
+} from "./vocabLookup.js";
 import {
   allConfiguredConceptForms,
   isOneTokenMemberOfLongerPeerForm,
@@ -397,38 +401,15 @@ function attachSearchEquivalenceRecall(
   query.equivalentRecall = pairs;
 }
 
-function lexiconFrom(plugins: SearchPlugin[], extra: Iterable<string> | Set<string> | null | undefined) {
-  const words = new Set(extra || []);
-  for (const plugin of plugins) {
-    if (typeof plugin.lexicon === "function") {
-      for (const w of plugin.lexicon()) words.add(w);
-    }
-  }
-  return words;
-}
-
-/** Typo candidates stay length ≥ 5, matching `suggestTypoForms` and SearchEngine. */
-const MIN_SPELLING_KEY_LENGTH = 5;
-
 /**
- * Lemma-table keys join typo candidate generation only. They are not merged
- * into the title/configured-concept lexicon used for exact compound segmentation or
- * final-token prefix completion, so legitimate prefixes stay prefixes.
- *
- * Complexity: one bounded pass over each morphology table (site lemmas are a
- * fixed compiled map, not a document scan). `suggestTypoForms` still scans
- * the resulting candidate set with length-band ±2 and edit distance ≤ 2.
+ * Vocabulary scopes are per-index reusable `VocabLookup`s resolved by
+ * `vocabLookup.ts` (see `QueryVocabScopes`): `lex` (title/base + plugin
+ * `lexicon()`), `prefix` (surface + plugin `lexicon()`), and `spelling`
+ * (`lex` + plugin `lemmaTableKeys()` of length >= 5). Lemma-table keys join
+ * typo candidate generation only; they are not merged into the lexicon used
+ * for exact compound segmentation or final-token prefix completion, so
+ * legitimate prefixes stay prefixes. No per-query Set clones are made.
  */
-function spellingLexiconFrom(plugins: SearchPlugin[], base: Set<string>) {
-  const words = new Set(base);
-  for (const plugin of plugins) {
-    if (typeof plugin.lemmaTableKeys !== "function") continue;
-    for (const key of plugin.lemmaTableKeys()) {
-      if (typeof key === "string" && key.length >= MIN_SPELLING_KEY_LENGTH) words.add(key);
-    }
-  }
-  return words;
-}
 
 /**
  * Exact one-token query forms authored as configured lexical intent.
@@ -436,23 +417,48 @@ function spellingLexiconFrom(plugins: SearchPlugin[], base: Set<string>) {
  * excluded: they are recall forms, not independently authored query keys.
  * A complete one-token form is itself an explicit configured query form.
  */
-const explicitQueryIntentKeyCache = new WeakMap<object, Set<string>>();
+/**
+ * Content-keyed tokenize memo: keys are immutable strings, so reuse is
+ * sound forever; the set of keys is recomputed from live plugin structures
+ * on every call so in-place plugin mutation is never stale.
+ *
+ * Bounded eviction (not clear-all): a clear-all at 8192 entries made any
+ * plugin with >8k synonym keys re-tokenize its entire key set on every
+ * query (measured 122-159 ms vs 18 ms baseline at 50k keys). Hits are
+ * plain gets; only inserts past the cap evict, and then only the oldest
+ * half of entries (Map iteration order = insertion order), so a 50k-key
+ * plugin's working set stays resident across queries and behavior past
+ * the cap degrades to plain re-tokenization, never worse than uncached.
+ */
+const TOKENIZE_MEMO_MAX_ENTRIES = 65536;
+const explicitIntentTokenizeMemo = new Map<string, string[]>();
+
+function tokenizeMemoized(text: string): string[] {
+  const hit = explicitIntentTokenizeMemo.get(text);
+  if (hit) return hit;
+  const tokens = tokenize(text);
+  explicitIntentTokenizeMemo.set(text, tokens);
+  if (explicitIntentTokenizeMemo.size >= TOKENIZE_MEMO_MAX_ENTRIES) {
+    const evictCount = TOKENIZE_MEMO_MAX_ENTRIES >> 1;
+    const it = explicitIntentTokenizeMemo.keys();
+    for (let i = 0; i < evictCount; i++) {
+      const oldest = it.next().value;
+      if (oldest === undefined) break;
+      explicitIntentTokenizeMemo.delete(oldest);
+    }
+  }
+  return tokens;
+}
 
 function exactExplicitQueryIntentKeys(plugins: SearchPlugin[]): Set<string> {
   const keys = new Set<string>();
 
   for (const plugin of plugins) {
     if (plugin && typeof plugin === "object") {
-      const cached = explicitQueryIntentKeyCache.get(plugin);
-      if (cached) {
-        for (const key of cached) keys.add(key);
-        continue;
-      }
-      const pluginKeys = new Set<string>();
       if (plugin.name === "synonyms" && plugin.lookup instanceof Map) {
         for (const source of plugin.lookup.keys()) {
-          const tokens = tokenize(source);
-          if (tokens.length === 1) pluginKeys.add(tokens[0]);
+          const tokens = tokenizeMemoized(String(source));
+          if (tokens.length === 1) keys.add(tokens[0]);
         }
       }
       for (const sequence of plugin.sequences || []) {
@@ -461,12 +467,10 @@ function exactExplicitQueryIntentKeys(plugins: SearchPlugin[]): Set<string> {
           sequence.kind === "key" ||
           sequence.kind === "form"
         ) {
-          const tokens = tokenize(sequence.tokens.join(" "));
-          if (tokens.length === 1) pluginKeys.add(tokens[0]);
+          const tokens = tokenizeMemoized(sequence.tokens.join(" "));
+          if (tokens.length === 1) keys.add(tokens[0]);
         }
       }
-      explicitQueryIntentKeyCache.set(plugin, pluginKeys);
-      for (const key of pluginKeys) keys.add(key);
     }
   }
   return keys;
@@ -480,20 +484,20 @@ export { exactExplicitQueryIntentKeys };
  */
 function isProtectedFromUnknownRepair(
   token: string,
-  lex: Set<string>,
+  lex: VocabLookup,
   configuredConceptKeys: Set<string>,
   explicitQueryIntentKeys: Set<string>,
   plugins: SearchPlugin[]
 ) {
   if (lex.has(token) || configuredConceptKeys.has(token) || explicitQueryIntentKeys.has(token)) return true;
   if (pluginCanonicalLemma(plugins, token)) return true;
-  if (isPrefixOfVocabulary(token, lex)) return true;
+  if (lex.hasVocabularyPrefix(token)) return true;
   return false;
 }
 
 function repairUnknownExactCompounds(
   surface: string[],
-  lex: Set<string>,
+  lex: VocabLookup,
   configuredConceptKeys: Set<string>,
   explicitQueryIntentKeys: Set<string>,
   plugins: SearchPlugin[],
@@ -516,9 +520,7 @@ function repairUnknownExactCompounds(
   return out;
 }
 
-const MIN_FINAL_PREFIX_LEN = 4;
-/** Reject prefix completion when more than this many vocabulary words match; the prefix is too ambiguous to rewrite. */
-const MAX_PREFIX_COMPLETIONS = 48;
+/** Final-token prefix gates (min length 4, >48 completions is too ambiguous) live in `VocabLookup.prefixCompletions`. */
 const MAX_PHRASE_CANONICALS = 12;
 /** Prevents a malformed morphology plugin from cycling indefinitely. */
 const MAX_LEMMA_FIXED_POINT_ITERS = 4;
@@ -529,7 +531,7 @@ const MAX_PREFIX_ALTERNATIVES = 4;
 const PREFIX_UNIQUE_CONFIDENCE = 0.9;
 const PREFIX_AMBIGUOUS_CONFIDENCE = 0.55;
 
-function segmentExactCompound(token: unknown, lexicon: Set<string>) {
+function segmentExactCompound(token: unknown, lexicon: VocabLookup) {
   const t = String(token || "");
   if (t.length < 8 || t.length > MAX_COMPOUND_REPAIR_TOKEN_LENGTH || t.includes(" ")) return null;
   if (lexicon.has(t)) return null;
@@ -1077,18 +1079,7 @@ function formsForConfiguredConcept(concept: ConfiguredConcept) {
   return [...forms];
 }
 
-function isPrefixOfVocabulary(token: unknown, lex: Iterable<string>) {
-  const t = String(token || "");
-  if (t.length < 4) return false;
-  for (const w of lex) {
-    if (typeof w === "string" && w.length > t.length && w.startsWith(t)) return true;
-  }
-  return false;
-}
-
-function isPlausibleCompletionToken(word: unknown) {
-  return typeof word === "string" && /^[a-z]+$/.test(word);
-}
+/** Prefix existence/completion now live on `VocabLookup.hasVocabularyPrefix` / `prefixCompletions`. */
 
 /**
  * Apply the morphology plugin until it stabilizes (learning → learn).
@@ -1105,26 +1096,11 @@ function lemmaFixedPoint(lemmaFn: (t: string) => string, token: unknown) {
 }
 
 /**
- * Surface completions of an incomplete FINAL query token.
- * Stops once overflow of MAX_PREFIX_COMPLETIONS is proven; the prefix is then
- * too ambiguous to rewrite.
+ * Surface completions of an incomplete FINAL query token are enumerated by
+ * `VocabLookup.prefixCompletions` over the sorted prefix range, stopping
+ * once overflow past 48 plausible completions proves the prefix too
+ * ambiguous to rewrite. Gates and ordering are unchanged.
  */
-function prefixCompletions(prefix: string, vocab: Set<string>) {
-  const t = String(prefix || "");
-  if (t.length < MIN_FINAL_PREFIX_LEN) return [];
-  if (isAllDigitToken(t) || /\d/.test(t)) return [];
-  if (DEFAULT_STOP.has(t)) return [];
-  const out: string[] = [];
-  for (const w of vocab) {
-    if (!isPlausibleCompletionToken(w)) continue;
-    if (w.length <= t.length) continue;
-    if (!allowPrefixMatch(t, w)) continue;
-    out.push(w);
-    if (out.length > MAX_PREFIX_COMPLETIONS) return [];
-  }
-  out.sort();
-  return out;
-}
 
 /**
  * Complete only the last active token: prefix → vocabulary word → morphology.
@@ -1134,7 +1110,7 @@ function prefixCompletions(prefix: string, vocab: Set<string>) {
  */
 function applyFinalTokenPrefixCompletion(
   tokens: QueryToken[],
-  vocab: Set<string>,
+  vocab: VocabLookup,
   lemmaFn: (token: string) => string
 ): { tokens: QueryToken[]; prefixCompletion: PrefixCompletion | null } {
   if (!tokens.length) return { tokens, prefixCompletion: null };
@@ -1147,7 +1123,7 @@ function applyFinalTokenPrefixCompletion(
   if (last.sources.includes("typo-correction") || last.sources.includes("leet-decode")) {
     return { tokens, prefixCompletion: null };
   }
-  const completions = prefixCompletions(typed, vocab);
+  const completions = vocab.prefixCompletions(typed);
   if (!completions.length) return { tokens, prefixCompletion: null };
   const byCanon = new Map<string, string[]>();
   for (const word of completions) {
@@ -1203,17 +1179,23 @@ function configuredConceptKeysFrom(plugins: SearchPlugin[]) {
  * provenance. The final token may be replaced (not mutated) when a unique
  * prefix completion exists.
  */
+/** `AnalyzeOptions` plus optional prebuilt per-index vocabulary scopes (engine path). */
+export interface AnalyzeQueryOptions extends AnalyzeOptions {
+  vocabScopes?: QueryVocabScopes;
+}
+
 export function analyzeQuery(
   rawQuery: unknown,
-  { plugins = [], lexicon = [], prefixLexicon, signal }: AnalyzeOptions = {}
+  { plugins = [], lexicon = [], prefixLexicon, signal, vocabScopes }: AnalyzeQueryOptions = {}
 ): AnalyzedQuery {
   throwIfAborted(signal);
   plugins = bindMorphologyDerivedEquivalences(plugins);
   const raw = String(rawQuery ?? "");
   const configured = findConfiguredConceptPlugin(plugins);
-  const lex = lexiconFrom(plugins, lexicon);
-  const prefixLex = prefixLexicon == null ? lex : lexiconFrom(plugins, prefixLexicon);
-  const spellingLex = spellingLexiconFrom(plugins, lex);
+  const scopes = vocabScopes ?? resolveAnalyzeVocabScopes({ lexicon, prefixLexicon, plugins });
+  const lex = scopes.lex;
+  const prefixLex = scopes.prefix;
+  const spellingLex = scopes.spelling;
   const configuredConceptKeys = configuredConceptKeysFrom(plugins);
   const explicitQueryIntentKeys = exactExplicitQueryIntentKeys(plugins);
   const alternatives: QueryAlternative[] = [];
@@ -1266,9 +1248,9 @@ export function analyzeQuery(
     // edit-distance typo, even when the only nearby title/concept key is ide.
     const knownOrPrefix =
       lex.has(normalized) ||
-      isPrefixOfVocabulary(normalized, lex) ||
+      lex.hasVocabularyPrefix(normalized) ||
       (prefixLex !== lex &&
-        (prefixLex.has(normalized) || isPrefixOfVocabulary(normalized, prefixLex)));
+        (prefixLex.has(normalized) || prefixLex.hasVocabularyPrefix(normalized)));
     const typoHits =
       exactExplicitIntent ||
       knownOrPrefix ||
@@ -1511,12 +1493,16 @@ export function analyzeQuery(
  * Short alphanumeric literals (s3, h2, k8) are not treated as spelling errors.
  * Equal-distance edit candidates keep the lexicographically smaller form so the
  * choice does not depend on Set/corpus insertion order or document ids.
- * Work is O(|candidates|) with a ±2 length band and edit distance ≤ 2; lemma
- * keys enlarge that finite set and do not scan documents at query time.
+ *
+ * With a `VocabLookup` candidate set, edit-distance candidates are generated
+ * by the 3-disjoint-segment index (exact bounded Levenshtein verification,
+ * same ±2 length band and distance <= 2, same tie order); short tokens use
+ * an exact length-band scan. A plain iterable keeps the legacy full scan.
+ * Lemma keys enlarge that finite set and do not scan documents at query time.
  */
 export function suggestTypoForms(
   token: unknown,
-  candidateSet?: Iterable<string> | Set<string> | null,
+  candidateSet?: Iterable<string> | Set<string> | VocabLookup | null,
   { signal }: { signal?: AbortSignal } = {}
 ): TypoSuggestion[] {
   const t = String(token || "");
@@ -1526,15 +1512,20 @@ export function suggestTypoForms(
   const out: TypoSuggestion[] = [];
   if (collapsed !== t) out.push({ form: collapsed, distance: 1, provenance: "repeat-collapse" });
   let best: TypoSuggestion | null = null;
-  let i = 0;
-  for (const cand of candidateSet || []) {
-    if ((i++ & 63) === 0) throwIfAborted(signal);
-    if (typeof cand !== "string") continue;
-    if (Math.abs(cand.length - collapsed.length) > 2) continue;
-    const d = levenshtein(collapsed, cand);
-    if (d === 0 || d > 2) continue;
-    if (!best || d < best.distance || (d === best.distance && cand < best.form)) {
-      best = { form: cand, distance: d, provenance: "edit-distance" };
+  if (candidateSet instanceof VocabLookup) {
+    const hit = candidateSet.bestEditWithin2(collapsed, { signal });
+    if (hit) best = { form: hit.form, distance: hit.distance, provenance: "edit-distance" };
+  } else {
+    let i = 0;
+    for (const cand of candidateSet || []) {
+      if ((i++ & 63) === 0) throwIfAborted(signal);
+      if (typeof cand !== "string") continue;
+      if (Math.abs(cand.length - collapsed.length) > 2) continue;
+      const d = levenshtein(collapsed, cand);
+      if (d === 0 || d > 2) continue;
+      if (!best || d < best.distance || (d === best.distance && cand < best.form)) {
+        best = { form: cand, distance: d, provenance: "edit-distance" };
+      }
     }
   }
   if (best) out.push(best);
