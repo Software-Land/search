@@ -569,14 +569,37 @@ function objectId(obj: object): number {
   return id;
 }
 
-function pluginGenerationTag(plugin: SearchPlugin): string {
-  const bag = plugin as unknown as Record<string, unknown>;
+function generationTag(owner: object): string {
+  const bag = owner as unknown as Record<string, unknown>;
   const parts: string[] = [];
   for (const field of ["vocabGeneration", "generation", "indexIdentity", "version"]) {
     const value = bag[field];
     if (typeof value === "string" || typeof value === "number") parts.push(`${field}=${value}`);
   }
   return parts.join(",");
+}
+
+interface HookFingerprint {
+  count: number;
+  lenSum: number;
+  sumHash: number;
+  xorHash: number;
+}
+
+function newHookFingerprint(): HookFingerprint {
+  return { count: 0, lenSum: 0, sumHash: 0, xorHash: 0 };
+}
+
+function visitHookWord(acc: HookFingerprint, what: unknown): void {
+  const h = wordFingerprint(what);
+  acc.sumHash = (acc.sumHash + Math.imul(h, 2654435761)) >>> 0;
+  acc.xorHash = (acc.xorHash ^ ((h << 13) | (h >>> 19))) >>> 0;
+  acc.count++;
+  acc.lenSum += typeof what === "string" ? what.length : String(what).length;
+}
+
+function hookFingerprintPart(acc: HookFingerprint): string {
+  return `${acc.count}:${acc.lenSum}:${acc.sumHash.toString(16)}:${acc.xorHash.toString(16)}`;
 }
 
 /**
@@ -594,32 +617,28 @@ function collectPluginVocab(plugins: SearchPlugin[]): CollectedPluginVocab {
   const keyParts: string[] = [];
   for (const plugin of plugins) {
     if (!plugin || typeof plugin !== "object") continue;
-    let sumHash = 0;
-    let xorHash = 0;
-    let count = 0;
-    let lenSum = 0;
-    const visit = (what: unknown) => {
-      const h = wordFingerprint(what);
-      sumHash = (sumHash + Math.imul(h, 2654435761)) >>> 0;
-      xorHash = (xorHash ^ ((h << 13) | (h >>> 19))) >>> 0;
-      count++;
-      lenSum += typeof what === "string" ? what.length : String(what).length;
-    };
+    // Hooks are fingerprinted separately: moving a word between lexicon()
+    // and lemmaTableKeys() changes scope membership (lexicon words join
+    // lex/prefix; lemma keys join spelling only) and must invalidate.
+    const lexiconAcc = newHookFingerprint();
+    const lemmaAcc = newHookFingerprint();
     if (typeof plugin.lexicon === "function") {
       for (const w of plugin.lexicon()) {
         lexiconWords.push(w);
-        visit(w);
+        visitHookWord(lexiconAcc, w);
       }
     }
     if (typeof plugin.lemmaTableKeys === "function") {
       for (const k of plugin.lemmaTableKeys()) {
         if (typeof k === "string" && k.length >= MIN_SPELLING_KEY_LENGTH) {
           lemmaKeysGe5.push(k);
-          visit(k);
+          visitHookWord(lemmaAcc, k);
         }
       }
     }
-    keyParts.push(`${objectId(plugin)}:${pluginGenerationTag(plugin)}:${count}:${lenSum}:${sumHash.toString(16)}:${xorHash.toString(16)}`);
+    keyParts.push(
+      `${objectId(plugin)}:${generationTag(plugin)}:L${hookFingerprintPart(lexiconAcc)}:K${hookFingerprintPart(lemmaAcc)}`
+    );
   }
   return { key: keyParts.join("|"), lexiconWords, lemmaKeysGe5 };
 }
@@ -662,11 +681,40 @@ function buildScopes(args: {
   return { lex: lexMerged, prefix, spelling, typo, surface };
 }
 
+/**
+ * Collections at or below this size are content-hashed per validation, so
+ * even same-size in-place swaps invalidate. Above it, validation is
+ * identity + size + generation tag: fully hashing a 500k-term vocabulary
+ * per query (~60 ms measured) would cost more than the clones this module
+ * exists to eliminate, and index vocabularies are build-time snapshots
+ * replaced wholesale on re-index (a new generation). Owners that mutate a
+ * large vocabulary in place can bump `vocabGeneration`/`generation`.
+ */
+const SMALL_COLLECTION_HASH_LIMIT = 4096;
+
+function collectionFingerprint(value: unknown): string {
+  if (value == null) return "none";
+  if (typeof value === "string") {
+    return `str:${value.length}:${hashSubstring(value, 0, value.length).toString(16)}`;
+  }
+  if (typeof value !== "object") return `other:${++uncacheableCounter}`;
+  const size = iterableSize(value);
+  const hashable =
+    (value instanceof Set || value instanceof Map || Array.isArray(value)) &&
+    size >= 0 &&
+    size <= SMALL_COLLECTION_HASH_LIMIT;
+  if (!hashable) return `obj:${objectId(value)}:${size}`;
+  const acc = newHookFingerprint();
+  for (const entry of value as Iterable<unknown>) visitHookWord(acc, entry);
+  return `obj:${objectId(value)}:${size}:${hookFingerprintPart(acc)}`;
+}
+
 interface IndexScopeEntry {
   titleSet: SearchIndex["titleTokenSet"] | undefined;
   surfaceSet: SearchIndex["surfaceVocabulary"] | undefined;
-  titleSize: number;
-  surfaceSize: number;
+  titleFingerprint: string;
+  surfaceFingerprint: string;
+  generation: string;
   key: string;
   scopes: QueryVocabScopes;
 }
@@ -675,24 +723,28 @@ const indexScopeCache = new WeakMap<object, IndexScopeEntry>();
 
 /**
  * Scopes for a built search index, cached on the index object itself and
- * validated per query by set identity + size and the plugin content
- * fingerprint. Re-indexing replaces the index object (and its sets), which
- * misses the cache and rebuilds; in-place set growth/shrinkage and plugin
- * mutation change the validation inputs and rebuild as well.
+ * validated per query by collection fingerprint (identity + size, plus a
+ * content hash for small collections — see SMALL_COLLECTION_HASH_LIMIT),
+ * an optional index generation tag, and the plugin content fingerprint.
+ * Re-indexing replaces the index object (and its sets), which misses the
+ * cache and rebuilds; in-place mutation detectable by the fingerprint and
+ * plugin mutation rebuild as well.
  */
 export function resolveIndexVocabScopes(index: SearchIndex, plugins: SearchPlugin[]): QueryVocabScopes {
   const titleSet = index.titleTokenSet;
   const surfaceSet = index.surfaceVocabulary || index.titleTokenSet;
   const collected = collectPluginVocab(plugins);
-  const titleSize = titleSet?.size ?? -1;
-  const surfaceSize = surfaceSet?.size ?? -1;
+  const titleFingerprint = collectionFingerprint(titleSet);
+  const surfaceFingerprint = collectionFingerprint(surfaceSet);
+  const generation = generationTag(index);
   const cached = indexScopeCache.get(index);
   if (
     cached &&
     cached.titleSet === titleSet &&
     cached.surfaceSet === surfaceSet &&
-    cached.titleSize === titleSize &&
-    cached.surfaceSize === surfaceSize &&
+    cached.titleFingerprint === titleFingerprint &&
+    cached.surfaceFingerprint === surfaceFingerprint &&
+    cached.generation === generation &&
     cached.key === collected.key
   ) {
     return cached.scopes;
@@ -704,7 +756,15 @@ export function resolveIndexVocabScopes(index: SearchIndex, plugins: SearchPlugi
     surfaceBase: surfaceSet,
     collected,
   });
-  indexScopeCache.set(index, { titleSet, surfaceSet, titleSize, surfaceSize, key: collected.key, scopes });
+  indexScopeCache.set(index, {
+    titleSet,
+    surfaceSet,
+    titleFingerprint,
+    surfaceFingerprint,
+    generation,
+    key: collected.key,
+    scopes,
+  });
   return scopes;
 }
 
@@ -715,20 +775,15 @@ function iterableSize(value: unknown): number {
   return -1;
 }
 
-function iterableCachePart(value: unknown): string {
-  if (typeof value === "string") return `str:${value.length}:${hashSubstring(value, 0, value.length).toString(16)}`;
-  if (value && typeof value === "object") return `obj:${objectId(value)}`;
-  return `other:${++uncacheableCounter}`;
-}
-
 let uncacheableCounter = 0;
 
 const analyzeScopeCache = new Map<string, QueryVocabScopes>();
 
 /**
  * Scopes for a direct `analyzeQuery` call that did not supply prebuilt
- * scopes. Cached by base-iterable identity + size and the plugin content
- * fingerprint (bounded cache; fresh array literals simply rebuild).
+ * scopes. Cached by base-collection fingerprint (identity + size, plus a
+ * content hash for small collections) and the plugin content fingerprint
+ * (bounded cache; fresh array literals simply rebuild).
  * `prefixLexicon == null` keeps the legacy identity `prefix === lex`.
  */
 export function resolveAnalyzeVocabScopes(args: {
@@ -740,10 +795,8 @@ export function resolveAnalyzeVocabScopes(args: {
   const hasPrefix = args.prefixLexicon != null;
   const collected = collectPluginVocab(args.plugins);
   const key = [
-    iterableCachePart(lexicon),
-    iterableSize(lexicon),
-    hasPrefix ? iterableCachePart(args.prefixLexicon) : "self",
-    hasPrefix ? iterableSize(args.prefixLexicon) : -1,
+    collectionFingerprint(lexicon),
+    hasPrefix ? collectionFingerprint(args.prefixLexicon) : "self",
     collected.key,
   ].join("|");
   const cached = analyzeScopeCache.get(key);
