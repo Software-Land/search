@@ -168,7 +168,7 @@ async function main() {
   log(`artifact ${artifactBytes} bytes (${(artifactBytes / size).toFixed(1)}/doc) compile ${artifactCompileMs.toFixed(0)} ms`);
 
   phase = "create-engine-and-index";
-  let engine = SearchEngine.create({
+  const engine = SearchEngine.create({
     schema: SCHEMA,
     plugins,
     lexicalIndex,
@@ -327,9 +327,38 @@ async function main() {
     await worker.terminate().catch(() => {});
   }
 
+  // Secondary probe: compile-at-index (no supplied artifact) build time.
+  phase = "no-artifact-probe";
+  let noArtifactProbe = null;
+  let probeEngine = null;
+  if (size <= artifactProbeMax) {
+    try {
+      // Best-effort secondary probe: a failure here must never discard the
+      // primary measurements above. GC first so leftover state from the
+      // query modes does not inflate the probe's peak pressure.
+      if (typeof globalThis.gc === "function") { globalThis.gc(); globalThis.gc(); }
+      probeEngine = SearchEngine.create({
+        schema: SCHEMA,
+        plugins,
+        documentRelationships: authored.documentRelationships ?? null,
+        retriever: "indexed",
+      });
+      const t0 = performance.now();
+      const info = await probeEngine.index(documents);
+      noArtifactProbe = { indexMs: Number((performance.now() - t0).toFixed(1)), indexInfo: info };
+      log(`no-artifact index ${noArtifactProbe.indexMs} ms`);
+    } catch (probeErr) {
+      noArtifactProbe = { error: String(probeErr?.message || probeErr) };
+      log(`no-artifact probe failed (primary measurements retained): ${noArtifactProbe.error}`);
+    }
+  } else {
+    noArtifactProbe = { skipped: true, reason: `size ${size} > --artifact-probe-max ${artifactProbeMax}` };
+  }
+
   phase = "retained-snapshot";
   documents.length = 0;
   lexicalIndex = null; // engine retains compact state, not the envelope
+  probeEngine = null;
   authored = null;
   snap("retained-after-drop-post-gc", { gc: true });
 
@@ -348,9 +377,6 @@ async function main() {
   }
 
   phase = "write-report";
-  let noArtifactProbe = size <= artifactProbeMax
-    ? null
-    : { skipped: true, reason: `size ${size} > --artifact-probe-max ${artifactProbeMax}` };
   const report = {
     harness: "scripts/perf/run-size v1",
     size,
@@ -403,42 +429,6 @@ async function main() {
   };
   writeFileSync(outPath, JSON.stringify(report, null, 2));
   log(`wrote ${outPath}`);
-
-  // Secondary probe: compile-at-index (no supplied artifact) build time.
-  // Runs after the primary report is on disk and after the benchmark
-  // engine is dropped, so leftover query/index state cannot inflate
-  // indexMs or discard completed measurements if the probe fails.
-  if (size <= artifactProbeMax) {
-    phase = "no-artifact-probe";
-    engine = null;
-    try {
-      if (typeof globalThis.gc === "function") { globalThis.gc(); globalThis.gc(); }
-      const probeDocuments = generateCorpus(size, seed);
-      const probeRelationshipMap = buildRelationshipMap(size);
-      const probeAuthored = compileAuthoredRelevance({
-        configuredConcepts: CONFIGURED_CONCEPTS,
-        relationshipMap: probeRelationshipMap,
-        documents: probeDocuments,
-      });
-      const probePlugins = [morphology(), ...(probeAuthored.plugins || [])];
-      const probeEngine = SearchEngine.create({
-        schema: SCHEMA,
-        plugins: probePlugins,
-        documentRelationships: probeAuthored.documentRelationships ?? null,
-        retriever: "indexed",
-      });
-      const t0 = performance.now();
-      const info = await probeEngine.index(probeDocuments);
-      noArtifactProbe = { indexMs: Number((performance.now() - t0).toFixed(1)), indexInfo: info };
-      log(`no-artifact index ${noArtifactProbe.indexMs} ms`);
-    } catch (probeErr) {
-      noArtifactProbe = { error: String(probeErr?.message || probeErr) };
-      log(`no-artifact probe failed (primary measurements retained): ${noArtifactProbe.error}`);
-    }
-    report.build.noArtifactProbe = noArtifactProbe;
-    writeFileSync(outPath, JSON.stringify(report, null, 2));
-    log(`wrote ${outPath}`);
-  }
 }
 
 main().catch((err) => {
