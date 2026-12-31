@@ -1,7 +1,12 @@
 import { analyzeQuery, exactExplicitQueryIntentKeys, suggestTypoForms } from "./query/analyze.js";
 // INTEGRATION (Workstream E): per-index vocab scopes for _prepareQuery only.
 import { resolveIndexVocabScopes, type VocabLookup } from "./query/vocabLookup.js";
-import { buildIndex, resolveSchema } from "./indexing/indexDocuments.js";
+import { analyzeDocument, buildIndex, resolveSchema } from "./indexing/indexDocuments.js";
+import {
+  buildCorpusStaticPackedStore,
+  PACKED_FEATURE_FACTS_PER_SET,
+  type CorpusStaticPackedStore,
+} from "./indexing/packedStore.js";
 import {
   compactIndexFromAnalyzed,
   exactPruningRuntime,
@@ -34,7 +39,7 @@ import { compileRankingEvidencePlan } from "./ranking/evidence/rankingEvidencePl
 import { RankingEvidenceSessionPool, rankingEvidenceStaticFor } from "./ranking/evidence/rankingEvidenceState.js";
 import { finalizeRankingEvidence, finalizeRankingEvidenceAsync } from "./ranking/evidence/rankingEvidenceFinalize.js";
 import { COOPERATION, checkpoint, createCooperation, isThenable, type Cooperation } from "./execution/cooperate.js";
-import { createPackedDirectHits, isPackedDirectFeatures } from "./ranking/evidence/rankingEvidencePacked.js";
+import { createPackedDirectHits, isPackedDirectFeatures, packedDirectMasks } from "./ranking/evidence/rankingEvidencePacked.js";
 import { packedSearchFallbackReason } from "./ranking/evidence/rankingEvidenceSearch.js";
 import { assembleDetailedResult, withPackedSearchMeta } from "./results/resultAssembly.js";
 import {
@@ -42,7 +47,16 @@ import {
   retrieveWithRankingEvidence,
   retrieveWithRankingEvidenceAsync,
 } from "./retrieval/retrievers.js";
-import { constraintsForStrategy, isZeroTermRelatedNeighbor } from "./ranking/constraints.js";
+import { compareConstraint, constraintsForStrategy, isZeroTermRelatedNeighbor } from "./ranking/constraints.js";
+import { adaptPackedLane } from "./groups/packedAdapter.js";
+import { buildQueryGroups } from "./groups/queryGroups.js";
+import { buildSignatureBuckets } from "./groups/ranking.js";
+import { rankGrouped } from "./groups/groupRanking.js";
+import { wasmKernelOrNull } from "./groups/kernel/wasm.js";
+import { tsKernel } from "./groups/kernel/typescript.js";
+import type { GroupEvidenceInput } from "./groups/groupEvidence.js";
+import { EVIDENCE_FACT_COUNT } from "./groups/types.js";
+import { buildAlignedBlockDiscovery, type AlignedDiscoveryIndex } from "./groups/alignedDiscovery.js";
 import { morphology } from "./morphology.js";
 import { compileConfiguredConceptPlugin } from "./relationships/configuredConcepts.js";
 import { bindMorphologyDerivedEquivalences } from "./query/synonyms.js";
@@ -63,7 +77,9 @@ import { ArtifactValidationError, InvalidDocumentError } from "./errors.js";
 import type {
   AdaptiveOptions,
   AnalyzedQuery,
+  GroupRankingOptions,
   FeaturedHit,
+  FeatureVector,
   FinishTimings,
   IndexedDocument,
   QueryAlternative,
@@ -84,6 +100,35 @@ import type {
 } from "./types.js";
 
 export { RELATIONSHIP_STRATEGIES, DEFAULT_RELATIONSHIP_STRATEGY };
+
+/**
+ * FeatureVector fields materialized into producer inputs by the group
+ * wiring (superset of GroupEvidenceInput + every field the production
+ * predicates classifyDirect/isWeakSingleTokenBodyPack/
+ * isEquivalentRecallBodyOnly read). Undefined reads are skipped so
+ * absence keeps fail-closed producer semantics.
+ */
+const GROUP_MATERIALIZED_FIELDS = [
+  "exactTitleMatch", "exactTitleTokenMatch", "typedSurfaceTitleMatch", "titleCoverage",
+  "queryCoverage", "titlePrefixQuality", "contextualTitlePrefix", "matchedPrefixTokens",
+  "activeFinalPrefix", "completedTitleToken", "unmatchedTitleTokensAfter",
+  "titleSequenceTightness", "contextualPrefixQuality", "configuredConceptMatch",
+  "configuredConceptFieldEvidence", "morphologyMatch", "typoDistance", "versionMatch",
+  "shortLiteralLeadMatch", "dottedSpanComponentTitleMatch", "phraseAdjacency",
+  "bodyLexicalMatch", "lexicalConceptCoverage", "coverageConceptCount",
+  "ordinaryEquivalenceBodyMatch", "titleTokenCount", "configuredFormEvidence",
+  "configuredFormCoverage", "configuredFormBodyMatch", "canonicalKeyTitle",
+  "queryTokenCount", "normalizedQueryPhrase", "matchingPhraseKey", "bodyPhraseCount",
+  "bodyPhraseFrequency", "titlePhraseFrequency", "summaryPhraseFrequency",
+  "exactTitleOrSummaryPhrase", "standaloneRecallMatch", "standaloneRecallScore",
+  "topicalRecallMatch", "topicalRecallFormCount", "topicalRecallTitleMatch",
+  "topicalPrimaryTitleMatch", "topicalRecallPhraseMatch", "topicalRecallScore",
+  "equivalentRecallMatch", "equivalentRecallFormCount", "equivalentRecallTitleMatch",
+  "equivalentRecallBodyMatch", "equivalentRecallScore",
+  "equivalentRecallBodyOccurrenceCount", "directBodyOccurrenceCount",
+  "relationshipStrength", "relationshipType", "relationshipSourceId", "retrievalScore",
+  "relevanceKind", "directClass", "configuredPrefixRecallScore",
+] as const;
 
 function packedFeatureStats(evaluated: number) {
   return {
@@ -276,6 +321,11 @@ export class SearchEngine {
   declare indexBuildMs: number;
   declare lastSearchMeta: Record<string, unknown> | null;
   declare _rankingEvidencePool: RankingEvidenceSessionPool;
+  declare groupRanking: Required<GroupRankingOptions>;
+  declare _groupOrdinalById: Map<string, number> | null;
+  declare _groupPackedStore: CorpusStaticPackedStore | null;
+  declare _groupAlignedIndex: AlignedDiscoveryIndex | null;
+  declare _groupAlignedBuildMs: number;
 
   constructor(options: SearchEngineOptions = {}) {
     const cfg = validateCreateOptions(options);
@@ -293,6 +343,11 @@ export class SearchEngine {
     this.indexBuildMs = 0;
     this.lastSearchMeta = null;
     this._rankingEvidencePool = new RankingEvidenceSessionPool();
+    this.groupRanking = cfg.groupRanking;
+    this._groupOrdinalById = null;
+    this._groupPackedStore = null;
+    this._groupAlignedIndex = null;
+    this._groupAlignedBuildMs = 0;
   }
 
   static create(options?: SearchEngineOptions) {
@@ -328,6 +383,7 @@ export class SearchEngine {
           }
         );
       }
+      this._buildGroupIndexState();
       this.indexBuildMs = performance.now() - t0;
       return { documentCount: this._index.documents.length, buildMs: this.indexBuildMs };
     }
@@ -341,6 +397,7 @@ export class SearchEngine {
             lexicalAnalyzerIdentity(this.plugins)
           );
     this._rankingEvidencePool.reset();
+    this._buildGroupIndexState();
     if (this.retriever && typeof this.retriever.prepare === "function") {
       this.retriever.prepare(this._index, { schema: this.schema, plugins: this.plugins });
     }
@@ -358,6 +415,59 @@ export class SearchEngine {
     }
     this.indexBuildMs = performance.now() - t0;
     return { documentCount: this._index.documents.length, buildMs: this.indexBuildMs };
+  }
+
+  /**
+   * Workstream K group-ready index state (corpus-static):
+   * - ordinal map: document id -> ordinal (rank in id-sorted order; the
+   *   kernel comparator's final tie-break is ordinal asc == id asc).
+   * - one corpus-static packed allocation via packedStore (27-fact stride
+   *   asserted authoritative against the groups kernel width).
+   * - analyzer-aligned block summaries when groupRanking.alignedSummaries
+   *   (skipping itself stays disabled this phase; build cost recorded).
+   */
+  _buildGroupIndexState() {
+    const documents = requireIndexed(this).documents;
+    const sortedIds = documents.map((d) => d.id).sort();
+    const byId = new Map<string, number>();
+    sortedIds.forEach((id, i) => byId.set(id, i));
+    this._groupOrdinalById = byId;
+    if (PACKED_FEATURE_FACTS_PER_SET !== EVIDENCE_FACT_COUNT) {
+      throw new Error(
+        `group wiring: packed-store fact stride ${PACKED_FEATURE_FACTS_PER_SET} != groups EVIDENCE_FACT_COUNT ${EVIDENCE_FACT_COUNT}`
+      );
+    }
+    this._groupPackedStore = buildCorpusStaticPackedStore({
+      documentCount: documents.length,
+      groupCount: 0,
+      memberCount: 0,
+      bitmapWordCount: 0,
+      featureSetCount: 0,
+      signatureCount: 0,
+    });
+    this._groupAlignedIndex = null;
+    this._groupAlignedBuildMs = 0;
+    if (this.groupRanking.alignedSummaries) {
+      const t = performance.now();
+      const lemmaFn =
+        this.plugins.find((p) => typeof p.lemma === "function")?.lemma || ((t: string) => t);
+      const analyzed = documents.map((doc, i) => {
+        const a = analyzeDocument(doc, this.schema, { lemma: lemmaFn, index: i });
+        return {
+          ordinal: byId.get(a.id) as number,
+          titleTokens: a.titleTokens,
+          titleLemmas: a.titleLemmas,
+          bodyTokens: a.bodyTokens,
+          bodyLemmas: a.bodyLemmas,
+          summaryTokens: a.summaryTokens,
+          summaryLemmas: a.summaryLemmas,
+          nonStopTitleCount: a.nonStopTitle.length,
+          related: false,
+        };
+      });
+      this._groupAlignedIndex = buildAlignedBlockDiscovery(analyzed);
+      this._groupAlignedBuildMs = performance.now() - t;
+    }
   }
 
   /**
@@ -749,6 +859,8 @@ export class SearchEngine {
       optimizedDirectCandidates?: number;
       directFeatureVectorsConstructed?: number;
       relationshipOnlyFeatureVectorsConstructed?: number;
+      groupRanking?: string | null;
+      groupFallbackReason?: string | null;
     }
   ) {
     const finished = this._finish(ranked, query, false, strategy, timings);
@@ -860,6 +972,294 @@ export class SearchEngine {
     })();
   }
 
+  /**
+   * Workstream K: early group eligibility. Decided right after query
+   * preparation (before buildQueryPlan) from the same packed-lane gate the
+   * packed attempt uses; execution still requires the plan (finalize and
+   * phrase extras consume it). Unsupported shapes never reach here because
+   * the packed gate already excludes them (full-scan/custom retrievers,
+   * weighted retrieval, diagnostics/explain, complete-interpretation).
+   */
+  _groupEligible(packedGateReason: string | null) {
+    return this.groupRanking.enabled && !packedGateReason && this._groupOrdinalById != null;
+  }
+
+  /**
+   * Mirror of _rankPackedFeatured's pre-steps: plan phrase extras appended
+   * in plan order, then the zero-term-neighbor occurrence backfill.
+   * Idempotent — the production fallback re-runs its own pre-steps and the
+   * seen-set dedups extras already appended here.
+   */
+  _groupPrepareFeatured(
+    featured: FeaturedHit[],
+    query: AnalyzedQuery,
+    plan: ReturnType<typeof buildQueryPlan>
+  ) {
+    const seen = new Set(featured.map((hit) => hit.document.id));
+    let extraDirectFeatureVectors = 0;
+    for (const hit of [...plan.exactHits, ...plan.prefixHits]) {
+      if (seen.has(hit.document.id)) continue;
+      seen.add(hit.document.id);
+      extraDirectFeatureVectors += 1;
+      featured.push(missingPhraseFeatured(query, hit.document));
+    }
+    if (featured.some((hit) => isZeroTermRelatedNeighbor(hit.features))) {
+      for (const hit of featured) {
+        const features = hit.features as FeatureVector & { directBodyOccurrenceCount?: number };
+        if (features.relevanceKind === "related") continue;
+        if (features.directClass !== "weak" && features.directClass !== "none") continue;
+        if (typeof features.directBodyOccurrenceCount === "number") continue;
+        features.directBodyOccurrenceCount = directBodyOccurrenceCount(query, hit.document);
+      }
+    }
+    const fullRelatedCount = featured.filter(
+      (hit) => hit.features.relevanceKind === "related"
+    ).length;
+    return { extraDirectFeatureVectors, fullRelatedCount };
+  }
+
+  /**
+   * Build packed-adapter candidates in ENCOUNTER order (= featured array
+   * order at ranking time: packed directs, related appends, phrase extras).
+   * Occurrence is attested compute-always: packed columns do not store
+   * directBodyOccurrenceCount, so any missing/non-integer count is computed
+   * with the production counter; counts already present came from
+   * extractFeatures/finalize computation. Packed directs take concept masks
+   * from the evidence session registry and lane-constant zero recall-score
+   * fields (packed eligibility rejects those query shapes; mirrors
+   * PackedDirectFeatures' constant getters). Appended hits carry mask 0 —
+   * the session never computed masks for them and production rows are
+   * mask-independent (signature/score exclude masks; only the retrieval
+   * hash includes them, which no production output depends on).
+   * Producer-ineligible batches throw (GroupEvidenceError) -> caller falls
+   * back to production ranking.
+   */
+  _groupAdapterCandidates(featured: FeaturedHit[], query: AnalyzedQuery) {
+    const ordinalById = this._groupOrdinalById;
+    if (!ordinalById) throw new Error("group wiring: ordinal map not built (index() required)");
+    const hitByOrdinal = new Map<number, FeaturedHit>();
+    const candidates = featured.map((hit, encounter) => {
+      const ordinal = ordinalById.get(hit.document.id);
+      if (ordinal === undefined) {
+        throw new Error(`group wiring: document ${hit.document.id} missing from ordinal map`);
+      }
+      hitByOrdinal.set(ordinal, hit);
+      // Materialize by explicit reads: PackedDirectFeatures exposes most
+      // fields as prototype getters, which object spread would miss.
+      const fv: Record<string, unknown> = {};
+      const src = hit.features as unknown as Record<string, unknown>;
+      for (const field of GROUP_MATERIALIZED_FIELDS) {
+        const v = src[field];
+        if (v !== undefined) fv[field] = v;
+      }
+      let titleConceptMask = 0;
+      let bodyConceptMask = 0;
+      if (isPackedDirectFeatures(hit.features)) {
+        const m = packedDirectMasks(hit);
+        if (!m) throw new Error("group wiring: packed direct hit without registered concept masks");
+        titleConceptMask = m.titleConceptMask;
+        bodyConceptMask = m.bodyConceptMask;
+        fv.standaloneRecallScore ??= 0;
+        fv.topicalRecallScore ??= 0;
+        fv.equivalentRecallScore ??= 0;
+        fv.equivalentRecallBodyOccurrenceCount ??= 0;
+      }
+      const occ = fv.directBodyOccurrenceCount;
+      if (typeof occ !== "number" || !Number.isInteger(occ) || occ < 0) {
+        fv.directBodyOccurrenceCount = directBodyOccurrenceCount(query, hit.document);
+      }
+      fv.occurrenceComputed = true;
+      return {
+        input: fv as unknown as GroupEvidenceInput,
+        ordinal,
+        encounter,
+        titleConceptMask,
+        bodyConceptMask,
+      };
+    });
+    return { candidates, hitByOrdinal };
+  }
+
+  _rankGroupedTable(
+    table: ReturnType<typeof buildQueryGroups>,
+    hitByOrdinal: Map<number, FeaturedHit>,
+    strategy: string,
+    { signal, limit, relatedLimit, examined }: { signal?: AbortSignal; limit: number; relatedLimit: number; examined: number }
+  ) {
+    const repHitBySig = new Map<number, FeaturedHit>();
+    let maxBucket = 0;
+    for (const b of buildSignatureBuckets(table)) {
+      repHitBySig.set(b.sigId, hitByOrdinal.get(b.membersEncounter[0] as number) as FeaturedHit);
+      if (b.membersEncounter.length > maxBucket) maxBucket = b.membersEncounter.length;
+    }
+    const cmpSigs = (a: number, b: number) =>
+      compareConstraint(repHitBySig.get(a) as never, repHitBySig.get(b) as never).order;
+    const certified = this.groupRanking.certified === true;
+    const grouped = rankGrouped(table, cmpSigs, {
+      limit,
+      relatedLimit,
+      strategy: strategy as "hybrid" | "separate" | "none",
+      signal,
+      occurrenceAlwaysComputed: true,
+      depthMode: certified ? "certified" : "uniform",
+      allowCertifiedDepth: certified,
+    });
+    if (grouped.mode === "fail-closed") {
+      throw new Error(`group wiring: facade fail-closed (${grouped.reasons.join(", ")})`);
+    }
+    // RankedHit annotations mirror production rankCandidates (rank.ts):
+    // rank = full-order position+1 (certified: required-row position+1),
+    // constraintVsNext = production compare vs the next ranked hit,
+    // constraintMeta cycles from the kernel SCC mirror mapped to rep ids.
+    // conflictCount diagnosis is production-graph work not mirrored here
+    // (meta-only field; explain is excluded from the group path).
+    const constraints = constraintsForStrategy(strategy);
+    const annotate = (hits: FeaturedHit[], cycles: number[][]): RankedHit[] => {
+      const constraintMeta = {
+        cycles: cycles.map((cyc) =>
+          cyc.map((sigId) => (repHitBySig.get(sigId)?.document.id ?? sigId) as unknown)
+        ),
+        conflictCount: 0,
+      };
+      return hits.map((c, i) => ({
+        ...c,
+        score: c.score ?? 0,
+        rank: i + 1,
+        constraintVsNext:
+          i + 1 < hits.length
+            ? compareConstraint(c as never, hits[i + 1] as never, constraints)
+            : { order: 0, applied: [], conflict: false, resolution: "unordered" as const },
+        constraintMeta: constraintMeta as RankedHit["constraintMeta"],
+      }));
+    };
+    if (grouped.mode === "uniform") {
+      const hits = grouped.order.ordinals.map((o) => hitByOrdinal.get(o) as FeaturedHit);
+      const ranked = annotate(hits, grouped.order.cycles);
+      return {
+        ranked,
+        groupMode: "uniform" as const,
+        representativeStats: {
+          exact: true,
+          requestedDepth: grouped.uniformDepth,
+          examined,
+          signatures: table.signatureCount,
+          retained: ranked.length,
+          maxRepresentativesPerSignature: maxBucket,
+          fallback: "none",
+          grouped: true,
+        },
+      };
+    }
+    const hits = grouped.certified.rows.map((r) => hitByOrdinal.get(r.ordinal) as FeaturedHit);
+    const ranked = annotate(hits, []);
+    return {
+      ranked,
+      groupMode: "certified" as const,
+      representativeStats: {
+        exact: true,
+        requestedDepth: grouped.certified.uniformDepth,
+        examined,
+        signatures: grouped.certified.signatureCount,
+        retained: grouped.certified.materializedTotal,
+        maxRepresentativesPerSignature: maxBucket,
+        fallback: "none",
+        grouped: true,
+        exhausted: grouped.certified.exhausted,
+      },
+    };
+  }
+
+  _rankGroupedFeatured(
+    featured: FeaturedHit[],
+    query: AnalyzedQuery,
+    plan: ReturnType<typeof buildQueryPlan>,
+    strategy: string,
+    { signal, limit, relatedLimit }: { signal?: AbortSignal; limit: number; relatedLimit: number }
+  ) {
+    const tSelect = performance.now();
+    const { extraDirectFeatureVectors, fullRelatedCount } = this._groupPrepareFeatured(
+      featured,
+      query,
+      plan
+    );
+    throwIfAborted(signal);
+    const { candidates, hitByOrdinal } = this._groupAdapterCandidates(featured, query);
+    const adapted = adaptPackedLane(candidates);
+    const kernel = this.groupRanking.wasm ? wasmKernelOrNull() ?? tsKernel : tsKernel;
+    const table = buildQueryGroups(adapted.facts, adapted.ordinals, featured.length, kernel, signal);
+    const selectionMs = performance.now() - tSelect;
+    const tRank = performance.now();
+    const rankedPack = this._rankGroupedTable(table, hitByOrdinal, strategy, {
+      signal,
+      limit,
+      relatedLimit,
+      examined: featured.length,
+    });
+    throwIfAborted(signal);
+    return {
+      featured,
+      ranked: rankedPack.ranked,
+      representativeStats: rankedPack.representativeStats,
+      fullRelatedCount,
+      selectionMs,
+      rankMs: performance.now() - tRank,
+      extraDirectFeatureVectors,
+      groupMode: rankedPack.groupMode as string,
+    };
+  }
+
+  async _rankGroupedFeaturedAsync(
+    featured: FeaturedHit[],
+    query: AnalyzedQuery,
+    plan: ReturnType<typeof buildQueryPlan>,
+    strategy: string,
+    {
+      signal,
+      limit,
+      relatedLimit,
+      cooperation,
+    }: { signal?: AbortSignal; limit: number; relatedLimit: number; cooperation: Cooperation }
+  ) {
+    const tSelect = performance.now();
+    const { extraDirectFeatureVectors, fullRelatedCount } = this._groupPrepareFeatured(
+      featured,
+      query,
+      plan
+    );
+    {
+      const pending = checkpoint(cooperation, signal, 0);
+      if (pending) await pending;
+    }
+    const { candidates, hitByOrdinal } = this._groupAdapterCandidates(featured, query);
+    const adapted = adaptPackedLane(candidates);
+    throwIfAborted(signal);
+    const kernel = this.groupRanking.wasm ? wasmKernelOrNull() ?? tsKernel : tsKernel;
+    const table = buildQueryGroups(adapted.facts, adapted.ordinals, featured.length, kernel, signal);
+    {
+      const pending = checkpoint(cooperation, signal, 0);
+      if (pending) await pending;
+    }
+    const selectionMs = performance.now() - tSelect;
+    const tRank = performance.now();
+    const rankedPack = this._rankGroupedTable(table, hitByOrdinal, strategy, {
+      signal,
+      limit,
+      relatedLimit,
+      examined: featured.length,
+    });
+    throwIfAborted(signal);
+    return {
+      featured,
+      ranked: rankedPack.ranked,
+      representativeStats: rankedPack.representativeStats,
+      fullRelatedCount,
+      selectionMs,
+      rankMs: performance.now() - tRank,
+      extraDirectFeatureVectors,
+      groupMode: rankedPack.groupMode as string,
+    };
+  }
+
   _searchPackedSync(
     query: AnalyzedQuery,
     plan: ReturnType<typeof buildQueryPlan>,
@@ -871,7 +1271,8 @@ export class SearchEngine {
       skipDuplicatePostingLists?: boolean;
       exactBlockSkip: Exclude<RetrieveOptions["exactBlockSkip"], undefined>;
     },
-    t0: number
+    t0: number,
+    useGroups = false
   ) {
     const compiled = compileRankingEvidencePlan(rankingEvidenceStaticFor(requireIndexed(this)), query);
     if (!compiled.eligible || !compiled.plan) return null;
@@ -906,13 +1307,45 @@ export class SearchEngine {
       });
       if (isThenable(expandedValue)) throw new Error("synchronous packed expansion suspended");
       const expanded = expandedValue;
-      const rankedPackValue = this._rankPackedFeatured(expanded.featured, query, plan, strategy, {
-        signal,
-        limit,
-        relatedLimit,
-      });
-      if (isThenable(rankedPackValue)) throw new Error("synchronous packed ranking suspended");
-      const rankedPack = rankedPackValue;
+      let rankedPack: {
+        featured: FeaturedHit[];
+        ranked: RankedHit[];
+        representativeStats: Record<string, unknown> | null;
+        fullRelatedCount: number;
+        selectionMs: number;
+        rankMs: number;
+        extraDirectFeatureVectors: number;
+        groupMode?: string;
+      };
+      let groupFallbackReason: string | null = null;
+      if (useGroups) {
+        try {
+          rankedPack = this._rankGroupedFeatured(expanded.featured, query, plan, strategy, {
+            signal,
+            limit,
+            relatedLimit,
+          });
+        } catch (groupError) {
+          if (signal?.aborted) throw groupError;
+          groupFallbackReason =
+            groupError instanceof Error ? groupError.message : String(groupError);
+          const rankedPackValue = this._rankPackedFeatured(expanded.featured, query, plan, strategy, {
+            signal,
+            limit,
+            relatedLimit,
+          });
+          if (isThenable(rankedPackValue)) throw new Error("synchronous packed ranking suspended");
+          rankedPack = rankedPackValue;
+        }
+      } else {
+        const rankedPackValue = this._rankPackedFeatured(expanded.featured, query, plan, strategy, {
+          signal,
+          limit,
+          relatedLimit,
+        });
+        if (isThenable(rankedPackValue)) throw new Error("synchronous packed ranking suspended");
+        rankedPack = rankedPackValue;
+      }
       const finished = this._finishPacked(rankedPack.ranked, query, strategy, {
         limit,
         relatedLimit,
@@ -947,6 +1380,8 @@ export class SearchEngine {
           expanded.directFeatureVectorsConstructed + rankedPack.extraDirectFeatureVectors,
         relationshipOnlyFeatureVectorsConstructed:
           expanded.relationshipOnlyFeatureVectorsConstructed,
+        groupRanking: rankedPack.groupMode ?? null,
+        groupFallbackReason,
       });
       session.release();
       return finished;
@@ -968,7 +1403,8 @@ export class SearchEngine {
       exactBlockSkip: Exclude<RetrieveOptions["exactBlockSkip"], undefined>;
     },
     t0: number,
-    cooperation: Cooperation
+    cooperation: Cooperation,
+    useGroups = false
   ) {
     const compiled = compileRankingEvidencePlan(rankingEvidenceStaticFor(requireIndexed(this)), query);
     if (!compiled.eligible || !compiled.plan) return null;
@@ -1011,13 +1447,46 @@ export class SearchEngine {
         const pending = checkpoint(cooperation, signal, 0);
         if (pending) await pending;
       }
-      const rankedPackValue = this._rankPackedFeatured(expanded.featured, query, plan, strategy, {
-        signal,
-        limit,
-        relatedLimit,
-        cooperation,
-      });
-      const rankedPack = isThenable(rankedPackValue) ? await rankedPackValue : rankedPackValue;
+      let rankedPack: {
+        featured: FeaturedHit[];
+        ranked: RankedHit[];
+        representativeStats: Record<string, unknown> | null;
+        fullRelatedCount: number;
+        selectionMs: number;
+        rankMs: number;
+        extraDirectFeatureVectors: number;
+        groupMode?: string;
+      };
+      let groupFallbackReason: string | null = null;
+      if (useGroups) {
+        try {
+          rankedPack = await this._rankGroupedFeaturedAsync(expanded.featured, query, plan, strategy, {
+            signal,
+            limit,
+            relatedLimit,
+            cooperation,
+          });
+        } catch (groupError) {
+          if (signal?.aborted) throw groupError;
+          groupFallbackReason =
+            groupError instanceof Error ? groupError.message : String(groupError);
+          const rankedPackValue = this._rankPackedFeatured(expanded.featured, query, plan, strategy, {
+            signal,
+            limit,
+            relatedLimit,
+            cooperation,
+          });
+          rankedPack = isThenable(rankedPackValue) ? await rankedPackValue : rankedPackValue;
+        }
+      } else {
+        const rankedPackValue = this._rankPackedFeatured(expanded.featured, query, plan, strategy, {
+          signal,
+          limit,
+          relatedLimit,
+          cooperation,
+        });
+        rankedPack = isThenable(rankedPackValue) ? await rankedPackValue : rankedPackValue;
+      }
       throwIfAborted(signal);
       const finished = this._finishPacked(rankedPack.ranked, query, strategy, {
         limit,
@@ -1053,6 +1522,8 @@ export class SearchEngine {
           expanded.directFeatureVectorsConstructed + rankedPack.extraDirectFeatureVectors,
         relationshipOnlyFeatureVectorsConstructed:
           expanded.relationshipOnlyFeatureVectorsConstructed,
+        groupRanking: rankedPack.groupMode ?? null,
+        groupFallbackReason,
       });
       session.release();
       return finished;
@@ -1101,6 +1572,18 @@ export class SearchEngine {
     const t0 = performance.now();
     const query = this._prepareQuery(rawQuery, { signal });
     const index = requireIndexed(this);
+    // Early eligibility (pre-plan): packed-lane gate + group wiring state.
+    const packedGateReason = packedSearchFallbackReason({
+      exactDiagnostics,
+      pruningMode,
+      retrievalScoreWeight: this.retrievalScoreWeight,
+      sourcePolicy,
+      retriever: this.retriever as import("./types.js").Retriever,
+      opts,
+      query,
+      index,
+    });
+    const groupEligible = this._groupEligible(packedGateReason);
     const plan = buildQueryPlan(query, index);
 
     const publicDepth = Math.max(0, limit, relatedLimit);
@@ -1124,19 +1607,8 @@ export class SearchEngine {
           : false
       ) as Exclude<RetrieveOptions["exactBlockSkip"], undefined>,
     };
-    if (
-      !packedSearchFallbackReason({
-        exactDiagnostics,
-        pruningMode,
-        retrievalScoreWeight: this.retrievalScoreWeight,
-        sourcePolicy,
-        retriever: this.retriever as import("./types.js").Retriever,
-        opts,
-        query,
-        index,
-      })
-    ) {
-      const packed = this._searchPackedSync(query, plan, opts, strategy, retrieveOpts, t0);
+    if (!packedGateReason) {
+      const packed = this._searchPackedSync(query, plan, opts, strategy, retrieveOpts, t0, groupEligible);
       if (packed) return packed;
     }
 
@@ -1249,6 +1721,18 @@ export class SearchEngine {
     const t0 = performance.now();
     const query = this._prepareQuery(rawQuery, { signal });
     const index = requireIndexed(this);
+    // Early eligibility (pre-plan): packed-lane gate + group wiring state.
+    const packedGateReason = packedSearchFallbackReason({
+      exactDiagnostics,
+      pruningMode,
+      retrievalScoreWeight: this.retrievalScoreWeight,
+      sourcePolicy,
+      retriever: this.retriever as import("./types.js").Retriever,
+      opts,
+      query,
+      index,
+    });
+    const groupEligible = this._groupEligible(packedGateReason);
     const plan = buildQueryPlan(query, index);
     {
       const pending = checkpoint(cooperation, signal, 0);
@@ -1277,19 +1761,8 @@ export class SearchEngine {
       ) as Exclude<RetrieveOptions["exactBlockSkip"], undefined>,
     };
     (retrieveOpts as { [COOPERATION]?: Cooperation })[COOPERATION] = cooperation;
-    if (
-      !packedSearchFallbackReason({
-        exactDiagnostics,
-        pruningMode,
-        retrievalScoreWeight: this.retrievalScoreWeight,
-        sourcePolicy,
-        retriever: this.retriever as import("./types.js").Retriever,
-        opts,
-        query,
-        index,
-      })
-    ) {
-      const packed = await this._searchPackedAsync(query, plan, opts, strategy, retrieveOpts, t0, cooperation);
+    if (!packedGateReason) {
+      const packed = await this._searchPackedAsync(query, plan, opts, strategy, retrieveOpts, t0, cooperation, groupEligible);
       if (packed) return packed;
     }
     const tRetrieve = performance.now();

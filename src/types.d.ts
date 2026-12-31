@@ -728,6 +728,13 @@ export interface ConstraintGraph {
   pairReports: Array<ConstraintCompareResult & { i: number; j: number }>;
 }
 
+export interface GroupRankingOptions {
+  enabled?: boolean;
+  certified?: boolean;
+  wasm?: boolean;
+  alignedSummaries?: boolean;
+}
+
 export interface SearchEngineOptions {
   schema?: Schema;
   plugins?: Array<SearchPlugin | null | undefined>;
@@ -738,6 +745,7 @@ export interface SearchEngineOptions {
   candidateLimit?: number | null;
   adaptive?: AdaptiveOptions | null;
   retrievalScoreWeight?: number;
+  groupRanking?: GroupRankingOptions;
 }
 
 export interface LexicalIndexArtifact {

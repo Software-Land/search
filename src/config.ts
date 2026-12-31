@@ -11,6 +11,7 @@ import {
 } from "./retrieval/retrievers.js";
 import type {
   AdaptiveOptions,
+  GroupRankingOptions,
   LexicalIndexArtifact,
   RelationshipArtifact,
   RelationshipGraphApi,
@@ -40,6 +41,7 @@ const CREATE_KEYS = new Set([
   "candidateLimit",
   "adaptive",
   "retrievalScoreWeight",
+  "groupRanking",
 ]);
 
 const FORBIDDEN_SCHEMA_KEYS = new Set(["__proto__", "prototype", "constructor"]);
@@ -54,6 +56,7 @@ interface CreatedConfig {
   candidateLimit: number | null;
   adaptive: AdaptiveOptions;
   retrievalScoreWeight: number;
+  groupRanking: Required<GroupRankingOptions>;
 }
 
 export function requireStrategy(value: unknown, opts?: { field?: string; optional?: false }): RelationshipStrategy;
@@ -180,6 +183,40 @@ export function resolvePublicRetriever(
   );
 }
 
+function validateGroupRanking(value: unknown): Required<GroupRankingOptions> {
+  const defaults: Required<GroupRankingOptions> = {
+    enabled: true,
+    certified: false,
+    wasm: false,
+    alignedSummaries: false,
+  };
+  if (value == null) return defaults;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new InvalidConfigurationError("groupRanking must be a plain object", {
+      field: "groupRanking",
+      expected: "object",
+    });
+  }
+  const out = { ...defaults };
+  for (const key of Object.keys(value)) {
+    if (!(key in defaults)) {
+      throw new InvalidConfigurationError(`Unknown groupRanking option "${key}"`, {
+        field: "groupRanking",
+        expected: Object.keys(defaults).join(" | "),
+      });
+    }
+    const v = (value as Record<string, unknown>)[key];
+    if (typeof v !== "boolean") {
+      throw new InvalidConfigurationError(`groupRanking.${key} must be a boolean`, {
+        field: `groupRanking.${key}`,
+        expected: "boolean",
+      });
+    }
+    out[key as keyof Required<GroupRankingOptions>] = v;
+  }
+  return out;
+}
+
 export function validateCreateOptions(options: unknown = {}): CreatedConfig {
   if (options == null || typeof options !== "object" || Array.isArray(options)) {
     throw new InvalidConfigurationError("SearchEngine.create() options must be a plain object", {
@@ -228,6 +265,7 @@ export function validateCreateOptions(options: unknown = {}): CreatedConfig {
     candidateLimit,
     adaptive,
     retrievalScoreWeight,
+    groupRanking: validateGroupRanking(opts.groupRanking),
   };
 }
 

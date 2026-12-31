@@ -169,6 +169,8 @@ export type PackedSearchMetaTimings = {
   optimizedDirectCandidates?: number;
   directFeatureVectorsConstructed?: number;
   relationshipOnlyFeatureVectorsConstructed?: number;
+  groupRanking?: string | null;
+  groupFallbackReason?: string | null;
 };
 
 /** Mutates meta in place so lastSearchMeta and the returned envelope share identity. */
@@ -183,5 +185,7 @@ export function withPackedSearchMeta(
   meta.relationshipOnlyFeatureVectorsConstructed =
     timings.relationshipOnlyFeatureVectorsConstructed ?? 0;
   meta.explainOnlyFeatureVectorsConstructed = 0;
+  meta.groupRanking = timings.groupRanking ?? null;
+  meta.groupFallbackReason = timings.groupFallbackReason ?? null;
   return meta;
 }

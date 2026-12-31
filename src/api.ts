@@ -125,6 +125,29 @@ export interface ExperimentalRetriever {
   ): Promise<unknown[]>;
 }
 
+/**
+ * Workstream K group ranking over the packed lane. Defaults: enabled for
+ * packed-eligible ordinary searches (exact production rows via the groups
+ * facade; ineligible evidence falls back to the existing packed ranking),
+ * uniform heap-parity depth, TS kernel, no aligned-summary skipping.
+ * Unsupported shapes (full-scan/custom retrievers, weighted retrieval,
+ * diagnostics/explain, complete-interpretation) never enter the group path.
+ */
+export interface GroupRankingOptions {
+  /** Group path on/off for eligible searches. Default true. */
+  enabled?: boolean;
+  /** Certified retain-proof depth instead of uniform heap-parity. Default false. */
+  certified?: boolean;
+  /** Use the opt-in WASM kernel for group building (TS fallback on any failure). Default false. */
+  wasm?: boolean;
+  /**
+   * Build analyzer-aligned block summaries at index() time. Skipping itself
+   * stays disabled this phase (measurement only); summaries are retained
+   * for a future reviewed enablement. Default false.
+   */
+  alignedSummaries?: boolean;
+}
+
 export interface SearchEngineOptions {
   schema?: Schema;
   plugins?: SearchPlugin[];
@@ -138,6 +161,7 @@ export interface SearchEngineOptions {
   adaptive?: AdaptiveOptions;
   /** @experimental Default 0. Not a supported ranking feature. */
   retrievalScoreWeight?: number;
+  groupRanking?: GroupRankingOptions;
 }
 
 /**

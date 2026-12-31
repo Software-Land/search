@@ -200,16 +200,37 @@ export function isPackedDirectFeatures(
   return value instanceof PackedDirectFeatures;
 }
 
+/**
+ * Concept masks per packed direct hit (workstream K group wiring).
+ * The evidence session owns title/body concept masks per candidate slot
+ * (rankingEvidenceState, configured bit ORed at finalize); PackedDirectFeatures
+ * does not expose them (production ranking ignores masks), but the groups
+ * 27-fact tuples carry them (retrieval hash). Registered by hit identity so
+ * downstream expansion appends/reorders cannot misalign slots.
+ */
+export type PackedDirectMasks = { titleConceptMask: number; bodyConceptMask: number };
+
+const masksByHit = new WeakMap<object, PackedDirectMasks>();
+
+export function packedDirectMasks(hit: FeaturedHit): PackedDirectMasks | undefined {
+  return masksByHit.get(hit);
+}
+
 export function createPackedDirectHit(
   hit: RetrievalHit,
   finalized: RankingEvidenceFinalized,
   candidate: number
 ): FeaturedHit {
-  return {
+  const featured: FeaturedHit = {
     ...hit,
     features: new PackedDirectFeatures(finalized, candidate) as unknown as FeatureVector,
     score: finalized.session.finalScore[candidate],
   };
+  masksByHit.set(featured, {
+    titleConceptMask: finalized.session.titleConceptMask[candidate] as number,
+    bodyConceptMask: finalized.session.bodyConceptMask[candidate] as number,
+  });
+  return featured;
 }
 
 export function createPackedDirectHits(
