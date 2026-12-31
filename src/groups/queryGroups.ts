@@ -21,7 +21,7 @@
  */
 import { TypedHashTable } from "./hashTable.js";
 import { carveLayout, i32View, u32View, u8View } from "./layout.js";
-import { hashFacts, hashRetrieval, scoreQ6FromFacts, signatureKey128, type GroupKernel, tsKernel } from "./kernel/kernel.js";
+import { type GroupKernel, tsKernel } from "./kernel/kernel.js";
 import { EVIDENCE_FACT_COUNT, F, OCCURRENCE_UNCOMPUTED, type GroupBuildStats, type PackedLayoutSection } from "./types.js";
 
 export type GroupTable = {

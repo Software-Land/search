@@ -357,7 +357,7 @@ export function rankGroupsCertified(
   }
   const sigIds = [...segsBySig.keys()];
   const B = sigIds.length;
-  const sigIndex = new Map(sigIds.map((s, i) => [s, i] as const));
+  // (signature index map removed: unused — buckets are addressed by position in sigIds)
 
   // Bucket graph over signatures -> SCC supernodes (same as rankGroups).
   const edges: number[] = [];
