@@ -146,7 +146,7 @@ async function main() {
 
   phase = "compile-authored";
   const tAuthored = performance.now();
-  const relationshipMap = buildRelationshipMap(size);
+  let relationshipMap = buildRelationshipMap(size);
   const relationshipMapEntryCount = Object.keys(relationshipMap).length;
   let authored = compileAuthoredRelevance({
     configuredConcepts: CONFIGURED_CONCEPTS,
@@ -169,7 +169,7 @@ async function main() {
   log(`artifact ${artifactBytes} bytes (${(artifactBytes / size).toFixed(1)}/doc) compile ${artifactCompileMs.toFixed(0)} ms`);
 
   phase = "create-engine-and-index";
-  const engine = SearchEngine.create({
+  let engine = SearchEngine.create({
     schema: SCHEMA,
     plugins,
     lexicalIndex,
@@ -348,12 +348,11 @@ async function main() {
   // probe failure (heap abort, SIGKILL) then leaves a complete interim
   // report on disk instead of discarding finished measurements. The
   // final write below rewrites it with probe + retained-snapshot data.
-  // Drop authored/artifact first (probe needs only documents +
-  // relationshipMap + relationships) so the interim write itself has
-  // heap headroom even near the limit. Keep the primary engine alive
-  // until retained-after-drop-post-gc so that stage still measures
-  // compact engine state after the corpus and envelope are released.
+  // Drop the primary engine/authored/artifact first (probe needs only
+  // documents + relationshipMap + relationships) so the interim write
+  // itself has heap headroom even near the limit.
   const probeRelationships = authored.documentRelationships ?? null;
+  engine = null;
   authored = null;
   lexicalIndex = null;
   try {
@@ -392,9 +391,8 @@ async function main() {
 
   phase = "retained-snapshot";
   documents.length = 0;
-  lexicalIndex = null; // engine retains compact state, not the envelope
+  relationshipMap = null;
   probeEngine = null;
-  authored = null;
   snap("retained-after-drop-post-gc", { gc: true });
 
   // writeReport is a hoisted function declaration (defined below); the
@@ -455,7 +453,7 @@ async function main() {
     writeFileSync(tmpPath, JSON.stringify(report, null, 2));
     renameSync(tmpPath, outPath);
   }
-  await writeReport(noArtifactProbe);
+  writeReport(noArtifactProbe);
   log(`wrote ${outPath}`);
 }
 
