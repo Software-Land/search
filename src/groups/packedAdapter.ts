@@ -16,15 +16,23 @@
  * order, but must assign encounter indices equal to production candidate
  * positions (including appended related extras at their append positions).
  *
- * Stamping goes through the strict producer (`stampEvidenceFacts`):
- * directClass is stamped via production `classifyDirect` when absent,
- * occurrence counts are always-computed + attested by the caller
- * (`occurrenceComputed: true` — see groupEvidence.ts), and ANY ineligible
- * candidate fails the whole batch closed (GroupEvidenceError), matching
- * the producer's fail-closed batch semantics.
+ * Concept masks are REQUIRED per candidate: the producer does not derive
+ * TITLE/BODY_CONCEPT_MASK from FeatureVector booleans (groupEvidence.ts);
+ * production owns them in the evidence session (`titleConceptMask` /
+ * `bodyConceptMask` per slot, rankingEvidenceState.ts; configured bit ORed
+ * at finalize). The constraint signature ignores masks (rankSignature.ts),
+ * but the retrieval hash includes them (kernel hashRetrieval), so dropping
+ * masks would merge retrieval groups that differ by concept hits. Masks
+ * are filled via `packEvidenceInputs` (batch eligibility + mask fill).
+ *
+ * Stamping goes through the strict producer: directClass is stamped via
+ * production `classifyDirect` when absent, occurrence counts are
+ * always-computed + attested by the caller (`occurrenceComputed: true` —
+ * see groupEvidence.ts), and ANY ineligible candidate fails the whole
+ * batch closed (GroupEvidenceError), matching the producer's fail-closed
+ * batch semantics.
  */
-import { stampEvidenceFacts, type GroupEvidenceInput } from "./groupEvidence.js";
-import { EVIDENCE_FACT_COUNT } from "./types.js";
+import { packEvidenceInputs, type GroupEvidenceInput } from "./groupEvidence.js";
 
 export type PackedLaneCandidate = {
   /** FeatureVector-shaped evidence (structural subset; see GroupEvidenceInput). */
@@ -33,6 +41,10 @@ export type PackedLaneCandidate = {
   ordinal: number;
   /** Explicit encounter index: production candidate-array position. */
   encounter: number;
+  /** Title concept mask (u32) from the evidence session; required. */
+  titleConceptMask: number;
+  /** Body concept mask (u32) from the evidence session; required. */
+  bodyConceptMask: number;
 };
 
 export type AdaptedPackedLane = {
@@ -45,6 +57,14 @@ export type AdaptedPackedLane = {
   count: number;
 };
 
+function checkMask(value: number, field: string, encounter: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new Error(
+      `packed adapter: ${field} for encounter ${encounter} must be a u32 integer, got ${String(value)}`,
+    );
+  }
+}
+
 export function adaptPackedLane(candidates: readonly PackedLaneCandidate[]): AdaptedPackedLane {
   const seenEncounter = new Set<number>();
   for (const c of candidates) {
@@ -54,16 +74,18 @@ export function adaptPackedLane(candidates: readonly PackedLaneCandidate[]): Ada
     if (!Number.isInteger(c.ordinal) || c.ordinal < 0) {
       throw new Error(`packed adapter: ordinal must be a non-negative integer, got ${String(c.ordinal)}`);
     }
+    checkMask(c.titleConceptMask, "titleConceptMask", c.encounter);
+    checkMask(c.bodyConceptMask, "bodyConceptMask", c.encounter);
     if (seenEncounter.has(c.encounter)) {
       throw new Error(`packed adapter: duplicate encounter index ${c.encounter}`);
     }
     seenEncounter.add(c.encounter);
   }
   const sorted = [...candidates].sort((a, b) => a.encounter - b.encounter);
-  const facts = new Int32Array(sorted.length * EVIDENCE_FACT_COUNT);
-  sorted.forEach((c, i) => {
-    stampEvidenceFacts(c.input, facts, i);
-  });
+  const facts = packEvidenceInputs(
+    sorted.map((c) => c.input),
+    sorted.map((c) => [c.titleConceptMask, c.bodyConceptMask] as const),
+  );
   return {
     facts,
     ordinals: Int32Array.from(sorted.map((c) => c.ordinal)),

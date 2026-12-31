@@ -83,17 +83,28 @@ function buildQueryGroupsImpl(
   let wasmUsed = false;
   if (useTyped && kernel.beginBuild) {
     const session = kernel.beginBuild(facts);
-    let nextSlot = 0;
-    while (nextSlot < slots) {
-      throwIfAborted(signal);
-      nextSlot = session.chunk(8192);
+    let finished = false;
+    try {
+      let nextSlot = 0;
+      while (nextSlot < slots) {
+        throwIfAborted(signal);
+        nextSlot = session.chunk(8192);
+      }
+      const fin = session.finish();
+      finished = true;
+      for (const rep of fin.reps) featureSlotRep.push(rep);
+      slotFeature.set(fin.slotFeature);
+      for (const h of fin.retrievalHashes) retrievalHashes.add(h);
+      hashProbes = fin.probes;
+      wasmUsed = true;
+    } finally {
+      // Abort/error between chunks must still release the shared-memory
+      // interleave guard (finish() clears it first); swallow secondary
+      // errors so the original abort/validation error propagates.
+      if (!finished) {
+        try { session.finish(); } catch { /* preserve original error */ }
+      }
     }
-    const fin = session.finish();
-    for (const rep of fin.reps) featureSlotRep.push(rep);
-    slotFeature.set(fin.slotFeature);
-    for (const h of fin.retrievalHashes) retrievalHashes.add(h);
-    hashProbes = fin.probes;
-    wasmUsed = true;
   }
   for (let s = 0; !wasmUsed && s < slots; s++) {
     if ((s & 8191) === 0) throwIfAborted(signal);

@@ -154,24 +154,34 @@ class WasmKernelImpl implements GroupKernel {
   beginBuild(facts: Int32Array): WasmBuildSession {
     if (this.buildActive) throw new Error("wasm kernel: build session already active (shared linear memory; call finish() first)");
     this.buildActive = true;
-    const slots = Math.floor(facts.length / EVIDENCE_FACT_COUNT);
+    let hashesOff = 0, valsOff = 0, repsOff = 0, slotFeatureOff = 0, retrievalOff = 0;
+    let slots = 0;
+    try {
+      slots = Math.floor(facts.length / EVIDENCE_FACT_COUNT);
+      const cap = nextPow2(Math.max(16, slots * 2));
+      const factsBytes = facts.byteLength;
+      hashesOff = BUILD_BASE + factsBytes;
+      valsOff = hashesOff + cap * 4;
+      repsOff = valsOff + cap * 4;
+      slotFeatureOff = repsOff + Math.max(16, slots) * 4;
+      retrievalOff = slotFeatureOff + Math.max(16, slots) * 4;
+      const total = retrievalOff + Math.max(16, slots) * 4;
+      this.ensureBytes(total);
+      // Stage facts (respects byteOffset of views).
+      this.u8View().set(new Uint8Array(facts.buffer, facts.byteOffset, facts.byteLength), BUILD_BASE);
+      const i32 = this.i32View();
+      i32.fill(-1, valsOff / 4, valsOff / 4 + cap);
+      i32.fill(0, repsOff / 4, repsOff / 4 + slots);
+      i32.fill(0, slotFeatureOff / 4, slotFeatureOff / 4 + slots);
+      i32[OUT_OFF / 4] = 0;
+      i32[OUT_OFF / 4 + 1] = 0;
+    } catch (e) {
+      // Setup failed before a session exists: never leave the guard locked
+      // (the instance may be the cached wasmKernelOrNull() singleton).
+      this.buildActive = false;
+      throw e;
+    }
     const cap = nextPow2(Math.max(16, slots * 2));
-    const factsBytes = facts.byteLength;
-    const hashesOff = BUILD_BASE + factsBytes;
-    const valsOff = hashesOff + cap * 4;
-    const repsOff = valsOff + cap * 4;
-    const slotFeatureOff = repsOff + Math.max(16, slots) * 4;
-    const retrievalOff = slotFeatureOff + Math.max(16, slots) * 4;
-    const total = retrievalOff + Math.max(16, slots) * 4;
-    this.ensureBytes(total);
-    // Stage facts (respects byteOffset of views).
-    this.u8View().set(new Uint8Array(facts.buffer, facts.byteOffset, facts.byteLength), BUILD_BASE);
-    const i32 = this.i32View();
-    i32.fill(-1, valsOff / 4, valsOff / 4 + cap);
-    i32.fill(0, repsOff / 4, repsOff / 4 + slots);
-    i32.fill(0, slotFeatureOff / 4, slotFeatureOff / 4 + slots);
-    i32[OUT_OFF / 4] = 0;
-    i32[OUT_OFF / 4 + 1] = 0;
     let next = 0;
     const ex = this.ex;
     const chunk = (n: number): number => {

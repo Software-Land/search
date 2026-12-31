@@ -1404,6 +1404,16 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
           let threw = "";
           try { buildQueryGroups(factsBad, new Int32Array([0, 1]), 2, wk); } catch (e) { threw = String(e); }
           check("wasm builder rejects invalid tuple (negative occurrence)", threw.length > 0, threw.slice(0, 120));
+          // Guard must be released after builder abort/error (finally finish),
+          // else the cached singleton stays locked (Bugbot Phase-6 finding).
+          let releasedAfterAbort = false, releasedAfterInvalid = false;
+          try { wk.wordsPopcount!(new Uint32Array([7]), 0, 1); releasedAfterInvalid = true; } catch { /* locked */ }
+          const ac = new AbortController();
+          ac.abort();
+          try { buildQueryGroups(factsFor([base(), base(), base()]), new Int32Array([0, 1, 2]), 3, wk, ac.signal); } catch { /* AbortError */ }
+          try { wk.wordsPopcount!(new Uint32Array([7]), 0, 1); releasedAfterAbort = true; } catch { /* locked */ }
+          check("wasm interleave guard released after builder abort/invalid (no stuck lock)",
+            releasedAfterAbort && releasedAfterInvalid);
         }
       }
     }
@@ -1662,7 +1672,15 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       for (let t = 0; t < TRIALS17; t++) {
         const fvs0 = gen17(t);
         const derived = t % 2 === 1;
-        const prodFvs = derived ? fvs0.map((fv) => ({ ...fv, directClass: classifyDirect(fv) })) : fvs0;
+        // Per-candidate concept masks vary by ordinal (same-signature
+        // candidates differing only by mask bits — Bugbot Phase-6 finding):
+        // identical masks go to the production oracle FVs and the adapter.
+        const titleMaskOf = (ord: number) => [0b101, 0b010, 0b111, 0][ord % 4] as number;
+        const bodyMaskOf = (ord: number) => [0b110, 0b001, 0b100, 0b011][ord % 4] as number;
+        const prodFvs = fvs0.map((fv, ord) => ({
+          ...(derived ? { ...fv, directClass: classifyDirect(fv) } : fv),
+          titleConceptMask: titleMaskOf(ord), bodyConceptMask: bodyMaskOf(ord),
+        })) as unknown as FeatureVector[];
         const n = fvs0.length;
         const fail17 = (what: string) => { viol17++; if (!firstV17) firstV17 = `trial=${t} derived=${derived} ${what}`; };
         // Encounter = shuffled permutation (production candidate order).
@@ -1675,6 +1693,8 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
           input: inputOf17(prodFvs[ord] as FeatureVector, derived),
           ordinal: ord,
           encounter: encounterOf[ord] as number,
+          titleConceptMask: titleMaskOf(ord),
+          bodyConceptMask: bodyMaskOf(ord),
         }));
         for (let i = cands.length - 1; i > 0; i--) { const j = Math.floor(rng17() * (i + 1)); const tmp = cands[i] as never; cands[i] = cands[j] as never; cands[j] = tmp; }
         let adapted: ReturnType<typeof adaptPackedLane>;
@@ -1726,6 +1746,16 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       check("adapter differential non-vacuous: skipped>0 trials asserted",
         trialsSkipped17 >= 200 && skipped17 > 0,
         `trials=${trialsSkipped17}/${TRIALS17} skipped=${skipped17}/${matches17}`);
+      {
+        let maskThrew = false;
+        try {
+          adaptPackedLane([{
+            input: inputOf17(mkFv17(), false), ordinal: 0, encounter: 0,
+            titleConceptMask: -1, bodyConceptMask: 0,
+          }]);
+        } catch { maskThrew = true; }
+        check("adapter rejects invalid concept mask (fail-closed)", maskThrew);
+      }
     }
     // (12) Session fail-closed + AbortSignal (review §5b/5c).
     {
