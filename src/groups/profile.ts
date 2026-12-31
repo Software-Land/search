@@ -26,6 +26,9 @@ import { planBodyPostingPruning } from "../retrieval/exactBlockSkip.js";
 import { buildCorpusGroups } from "./corpusGroups.js";
 import { buildOrdinalRuns, buildSequenceRuns, representativeSkipOverRuns, runStats, type PostingList } from "./evidenceRuns.js";
 import { buildQueryGroups, buildQueryGroupsMap } from "./queryGroups.js";
+import { packEvidenceInputs, producerEligibility, type GroupEvidenceInput } from "./groupEvidence.js";
+import { computeRetainProof } from "./groupPruning.js";
+import { extractFeatures } from "../features/features.js";
 import { perSignatureDepths, uniformDepthForDeepest } from "./ranking.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 import { runSelfTest } from "./selftest.js";
@@ -36,8 +39,14 @@ const proc = (globalThis as unknown as { process?: { argv: string[]; memoryUsage
 const gcFn = (globalThis as unknown as { gc?: () => void }).gc;
 
 function argVal(name: string, fallback: string): string {
-  const hit = proc?.argv.find((a) => a.startsWith(`--${name}=`));
-  return hit ? hit.slice(name.length + 3) : fallback;
+  const argv = proc?.argv ?? [];
+  const eq = argv.find((a) => a.startsWith(`--${name}=`));
+  if (eq) return eq.slice(name.length + 3);
+  const idx = argv.indexOf(`--${name}`);
+  if (idx >= 0 && idx + 1 < argv.length && !(argv[idx + 1] as string).startsWith("--")) {
+    return argv[idx + 1] as string;
+  }
+  return fallback;
 }
 function hasFlag(name: string): boolean { return !!proc?.argv.includes(`--${name}`); }
 
@@ -169,7 +178,16 @@ async function profileSize(n: number, iterations: number): Promise<AnyRec> {
       relationshipMs: meta.relationshipMs ?? null, selectionMs: meta.selectionMs ?? null,
       rankMs: meta.rankMs ?? null, totalMsMeta: meta.totalMs ?? null,
     };
-    const accounted = [breakdown.retrieveMs, breakdown.featureMs, breakdown.relationshipMs, breakdown.selectionMs, breakdown.rankMs].reduce<number>((s, v) => s + (typeof v === "number" ? v : 0), 0);
+    // Residual per-sample, then median: metas[] also contains warmup runs, so
+    // align by taking the last totalSamples.length entries (the timed ones,
+    // pushed in order by medianOfSamples). Mixing p50(total) with a single
+    // sample's accounted sum could go negative / misattribute (Bugbot).
+    const timedMetas = metas.slice(-totalSamples.length);
+    const residualSamples = timedMetas.map((m, i) => {
+      const acc = [m.retrieveMs, m.featureMs, m.relationshipMs, m.selectionMs, m.rankMs]
+        .reduce<number>((s, v) => s + (typeof v === "number" ? v : 0), 0);
+      return (totalSamples[i] as number) - acc;
+    });
     rows.push({
       query,
       searchP50Ms: Number(p50(totalSamples).toFixed(3)),
@@ -179,7 +197,7 @@ async function profileSize(n: number, iterations: number): Promise<AnyRec> {
       planExactHits: plan.exactHits?.length ?? null,
       planPrefixHits: plan.prefixHits?.length ?? null,
       breakdown,
-      residualMs: Number((p50(totalSamples) - accounted).toFixed(3)),
+      residualMs: Number(p50(residualSamples).toFixed(3)),
       matchCount: meta.matchCount ?? null,
       candidateCount: meta.candidateCount ?? null,
       featureVectors: meta.featureVectorsConstructed ?? null,
@@ -406,20 +424,145 @@ function profilePhase2(): AnyRec {
   return { typedVsMap400k: typedVsMap, evidenceRuns: runsReport };
 }
 
+/**
+ * Phase 3 real-evidence measurement: production retrieval + extractFeatures
+ * per hit → groupEvidence producer (directClass stamped via classifyDirect
+ * when absent; occurrence always computed by extractFeatures) → typed
+ * grouping → P1 retain proof (top-10 + related-5 production config).
+ * Counters separate discovery (every match touched once by grouping) from
+ * materialization (Σ retained under P1) and per-band headers (1/signature).
+ * Masks: concept i set when any concept form ∈ doc title/body token|lemma set.
+ */
+async function profilePhase3(): Promise<AnyRec> {
+  const queries = ["network", "search index", "tls", "virtual private network", "searching"];
+  const sizes: AnyRec = {};
+  for (const n of [25000, 100000]) {
+    const docs = mixedCorpus(n);
+    const plugins = [morphology(), compileConfiguredConceptPlugin({ configuredConcepts: [{ key: "tls", aliases: [["transport", "layer", "security"]] }, { key: "ide", aliases: [["integrated", "development", "environment"]] }] })];
+    const lexical = compileLexicalIndex(docs as never, { schema: SCHEMA, plugins });
+    const engine = SearchEngine.create({ schema: SCHEMA, plugins, lexicalIndex: lexical, retriever: "indexed" });
+    await engine.index(docs as never);
+    const eng = engine as unknown as AnyRec;
+    const index = eng._index as any;
+    const ordById = new Map<string, number>();
+    (index.documents as any[]).forEach((d, i) => ordById.set(d.id, i));
+    const rows: AnyRec[] = [];
+    for (const query of queries) {
+      const q = eng._prepareQuery(query, {}) as any;
+      const hits = eng.retriever.retrieve(q, index, { candidateLimit: 10_000_000 }) as any[];
+      const tProd = performance.now();
+      const evidences: GroupEvidenceInput[] = [];
+      const masks: Array<[number, number]> = [];
+      const ordinals: number[] = [];
+      let eligible = 0;
+      let eligiblePackedLane = 0;
+      const ineligibleReasons: Record<string, number> = {};
+      const concepts: any[] = q.concepts ?? [];
+      for (const hit of hits) {
+        const doc = hit.document;
+        const fv = extractFeatures(q, doc, {
+          retrievalScore: typeof hit.retrievalScore === "number" ? hit.retrievalScore : 0,
+          relationship: hit.relationship ?? null,
+        });
+        const input = { ...(fv as unknown as GroupEvidenceInput) };
+        const elig = producerEligibility(input);
+        if (elig.eligible) eligible++;
+        // Packed-evidence lane (production eligible queries): retrievalScore
+        // is zeroed by finalize; measure eligibility under that lane.
+        if (producerEligibility({ ...input, retrievalScore: 0 }).eligible) eligiblePackedLane++;
+        else for (const r of elig.reasons) ineligibleReasons[r] = (ineligibleReasons[r] ?? 0) + 1;
+        evidences.push(input);
+        let tm = 0, bm = 0;
+        concepts.forEach((c, i) => {
+          const forms: string[] = (c.forms ?? []).map((f: string) => String(f).toLowerCase());
+          if (forms.some((f) => doc.titleTokenSet?.has(f) || doc.titleLemmaSet?.has(f))) tm |= 1 << i;
+          if (forms.some((f) => doc.bodyTokenSet?.has(f) || doc.bodyLemmaSet?.has(f))) bm |= 1 << i;
+        });
+        masks.push([tm, bm]);
+        ordinals.push(hit.documentOrdinal ?? ordById.get(doc.id) ?? -1);
+      }
+      const producerMs = performance.now() - tProd;
+      const tStamp = performance.now();
+      let facts: Int32Array;
+      try {
+        facts = packEvidenceInputs(evidences.map((e, i) => ({ ...e, directBodyOccurrenceCount: e.directBodyOccurrenceCount ?? -1 })), masks);
+      } catch {
+        // Batch fail-closed (some candidate ineligible): fall back per-candidate
+        // stamping with occurrence forced from fv (extractFeatures sets it; a
+        // missing value counts as uncomputed and is reported, not hidden).
+        facts = new Int32Array(evidences.length * EVIDENCE_FACT_COUNT);
+        const { stampEvidenceFacts } = await import("./groupEvidence.js");
+        evidences.forEach((e, i) => {
+          try { stampEvidenceFacts(e, facts, i); } catch { /* left zeroed; counted below */ }
+          facts[i * EVIDENCE_FACT_COUNT + F.TITLE_CONCEPT_MASK] = masks[i]?.[0] ?? 0;
+          facts[i * EVIDENCE_FACT_COUNT + F.BODY_CONCEPT_MASK] = masks[i]?.[1] ?? 0;
+        });
+      }
+      const stampMs = performance.now() - tStamp;
+      const ordArr = Int32Array.from(ordinals);
+      const buildSamples = medianOfSamples(() => { buildQueryGroups(facts, ordArr, n); }, 3, 1);
+      const table = buildQueryGroups(facts, ordArr, n);
+      const proofHybrid = computeRetainProof(table, { limit: 10, relatedLimit: 5, strategy: "hybrid", withinOrder: "bp-always" });
+      const proofCond = computeRetainProof(table, { limit: 10, relatedLimit: 5, strategy: "hybrid", withinOrder: "bp-conditional", weakPackEligible: true });
+      const matches = hits.length;
+      rows.push({
+        query,
+        matches,
+        eligible,
+        eligiblePackedLane,
+        ineligible: matches - eligible,
+        ineligibleReasons,
+        stampMsPerHit: matches ? Number((stampMs / matches).toFixed(5)) : 0,
+        concepts: concepts.length,
+        producerMsTotal: Number(producerMs.toFixed(2)),
+        producerMsPerHit: matches ? Number((producerMs / matches).toFixed(4)) : 0,
+        buildMsP50: Number(p50(buildSamples).toFixed(2)),
+        buildMsPer10kMatches: matches ? Number((p50(buildSamples) / (matches / 10000)).toFixed(3)) : 0,
+        featureSets: table.featureSetCount,
+        signatures: table.signatureCount,
+        retrievalGroups: table.stats.retrievalGroups,
+        scoreAvoidedPct: matches ? Number((100 * table.stats.scoreComputationsAvoided / matches).toFixed(2)) : 0,
+        proofHybridBpAlways: proofHybrid.sound ? {
+          materializationTouches: proofHybrid.materializationTouches,
+          skipped: proofHybrid.skippedTotal,
+          uniformDepth: proofHybrid.uniformDepth,
+          perBandTouches: proofHybrid.materializationTouches + proofHybrid.perBandHeaders,
+        } : { sound: false, failReason: proofHybrid.failReason },
+        proofHybridBpConditionalWeak: proofCond.sound ? {
+          materializationTouches: proofCond.materializationTouches,
+          skipped: proofCond.skippedTotal,
+        } : { sound: false, failReason: proofCond.failReason },
+        extrapolate1M: {
+          method: "matches x10 (DF stationarity 25k->100k); signatures saturated-assumed constant (banded fact space); retained <= signatures x uniformDepth(10)",
+          matches: matches * 10,
+          msGroupingAtBuildRate: Number((p50(buildSamples) * 10).toFixed(1)),
+        },
+      });
+    }
+    sizes[n] = rows;
+  }
+  return { sizes, config: "top-10 + related-5, hybrid, typed builder, producer-stamped facts" };
+}
+
 export async function runProfile(): Promise<AnyRec> {
   const iterations = Number(argVal("iterations", "15"));
   const sizes = argVal("sizes", "5000,25000").split(",").map(Number).filter(Boolean);
   const report: AnyRec = {
     node: proc?.argv[0] ?? "unknown",
-    selftest: runSelfTest(),
+    selftest: hasFlag("phase3-only") ? undefined : runSelfTest(),
     sizes: {},
   };
+  if (hasFlag("phase3-only")) {
+    report.phase3 = await profilePhase3();
+    return report;
+  }
   if (!hasFlag("synthetic-only")) {
     for (const n of sizes) report.sizes[n] = await profileSize(n, iterations);
   }
   if (!hasFlag("engine-only")) {
     report.synthetic = syntheticCeiling();
     report.phase2 = profilePhase2();
+    report.phase3 = await profilePhase3();
   }
   return report;
 }

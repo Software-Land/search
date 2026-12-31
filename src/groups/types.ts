@@ -72,7 +72,10 @@ export const F = {
   DIRECT_BODY_OCCURRENCE_COUNT: 9,
   /** phraseAdjacency x 4 (0, 2, 4 for 0, 0.5, 1). */
   PHRASE_ADJACENCY_Q4: 10,
-  /** min(typoDistance, 2) * 10 + typoTier*1000 packed small ints. */
+  /** min(typoDistance, 2) + typoTier*1000. Tier: 0 none/repair, 1 typo
+   * detected-correction, 2 adjacent transposition. Decoder:
+   * packed % 1000 = capped distance units (score term), Math.floor(packed
+   * /1000) = tier (equality only, never scored). */
   TYPO_PACKED: 11,
   /** version band: 0 none, 1 weak (compact-weak/dotted-weak), 2 dotted/compact-dotted. */
   VERSION_BAND: 12,
@@ -138,7 +141,8 @@ export type MembershipEncoding = "range" | "slice" | "bitmap" | "list";
  * - slice: members stored contiguously in the shared members array at
  *   [offset, offset+length). No per-group array object.
  * - bitmap: words at [offset, offset+ceil(docCount/32)) in the shared
- *   bitmap pool; bit o set <=> ordinal o is a member.
+ *   bitmap pool, where offset is a WORD offset (unscaled); bit o of the
+ *   word at offset + (o>>5) set <=> ordinal o is a member.
  * - list: alias of slice for tiny groups (kept distinct in stats only).
  */
 export type GroupMembership = {

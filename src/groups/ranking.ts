@@ -17,7 +17,7 @@
  * the facts carried here, except the conditional weak-pack gate, which a
  * production kernel evaluates from flags (see report).
  */
-import { collectMembers, memberAt, type GroupTable } from "./queryGroups.js";
+import { collectMembers, forEachMember, memberAt, type GroupTable } from "./queryGroups.js";
 import { EVIDENCE_FACT_COUNT, F } from "./types.js";
 
 export type SignatureComparator = (sigA: number, sigB: number) => number; // <0 A above B
@@ -34,6 +34,8 @@ export type RankedGroupOrder = {
 type SigBucket = {
   sigId: number;
   membersSorted: number[]; // ordinals in within-order
+  memberScore: number[]; // aligned with membersSorted (per-member feature-set score)
+  memberBp: number[]; // aligned bodyPhraseCount per member
   cursor: number;
 };
 
@@ -51,18 +53,25 @@ export function buildSignatureBuckets(table: GroupTable): SigBucket[] {
   }
   const buckets: SigBucket[] = [];
   for (const [sigId, groups] of bySig) {
-    const featSorted = groups.slice().sort((a, b) => {
-      const sa = table.featureScoreQ6[a] as number;
-      const sb = table.featureScoreQ6[b] as number;
-      if (sb !== sa) return sb - sa;
-      const pa = bodyPhraseOf(table, a);
-      const pb = bodyPhraseOf(table, b);
-      if (pb !== pa) return pb - pa;
-      return (table.groupStart[a] as number) - (table.groupStart[b] as number);
+    // Member-wise merge across feature sets: production orders DOCUMENTS by
+    // (score desc, bodyPhrase desc, ordinal asc). Concatenating whole
+    // feature-set groups mis-orders tied sets whose members interleave by
+    // ordinal, so sort the merged member list with per-member keys.
+    const entries: Array<{ ord: number; score: number; bp: number }> = [];
+    for (const g of groups) {
+      const fid = table.groupFeatureSet[g] as number;
+      const score = table.featureScoreQ6[fid] as number;
+      const bp = bodyPhraseOf(table, fid);
+      forEachMember(table, g, (ord) => entries.push({ ord, score, bp }));
+    }
+    entries.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
+    buckets.push({
+      sigId,
+      membersSorted: entries.map((e) => e.ord),
+      memberScore: entries.map((e) => e.score),
+      memberBp: entries.map((e) => e.bp),
+      cursor: 0,
     });
-    const members: number[] = [];
-    for (const g of featSorted) members.push(...collectMembers(table, g));
-    buckets.push({ sigId, membersSorted: members, cursor: 0 });
   }
   return buckets;
 }
@@ -118,9 +127,16 @@ export function tarjanScc(n: number, edges: Uint32Array, edgeCount: number): num
 export function rankGroups(
   table: GroupTable,
   compareSignatures: SignatureComparator,
-  scoreOfOrdinalHint: (sigId: number) => { scoreQ6: number; bodyPhraseCount: number },
+  /**
+   * @deprecated Retained for API compatibility. Ordering keys are now derived
+   * per-member from the group table itself; a per-signature hint cannot
+   * represent tied feature sets with different scores/bp inside one bucket,
+   * and using it mis-ordered frontier/block heads (Bugbot). Ignored.
+   */
+  scoreOfOrdinalHint: ((sigId: number) => { scoreQ6: number; bodyPhraseCount: number }) | undefined,
   limit: number,
 ): RankedGroupOrder {
+  void scoreOfOrdinalHint;
   const buckets = buildSignatureBuckets(table);
   const B = buckets.length;
   const edges: number[] = [];
@@ -152,34 +168,39 @@ export function rankGroups(
     indeg[b] = (indeg[b] as number) + 1;
   }
   // Block member lists sorted by within-order across buckets in the SCC.
-  type Super = { isBlock: boolean; members: number[]; cursor: number; sigIds: number[] };
+  type Super = {
+    isBlock: boolean; members: number[]; memberScore: number[]; memberBp: number[];
+    cursor: number; sigIds: number[];
+  };
   const supers: Super[] = comps.map((comp) => {
     if (comp.length === 1) {
       const bk = buckets[comp[0] as number] as SigBucket;
-      return { isBlock: false, members: bk.membersSorted, cursor: 0, sigIds: [bk.sigId] };
+      return { isBlock: false, members: bk.membersSorted, memberScore: bk.memberScore, memberBp: bk.memberBp, cursor: 0, sigIds: [bk.sigId] };
     }
     const all: Array<{ ord: number; score: number; bp: number }> = [];
     for (const b of comp) {
       const bk = buckets[b] as SigBucket;
-      const hint = scoreOfOrdinalHint(bk.sigId);
-      for (const ord of bk.membersSorted) all.push({ ord, score: hint.scoreQ6, bp: hint.bodyPhraseCount });
+      for (let i = 0; i < bk.membersSorted.length; i++) {
+        all.push({ ord: bk.membersSorted[i] as number, score: bk.memberScore[i] as number, bp: bk.memberBp[i] as number });
+      }
     }
     all.sort((x, y) => (y.score - x.score) || (y.bp - x.bp) || (x.ord - y.ord));
-    return { isBlock: true, members: all.map((m) => m.ord), cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId) };
+    return {
+      isBlock: true,
+      members: all.map((m) => m.ord), memberScore: all.map((m) => m.score), memberBp: all.map((m) => m.bp),
+      cursor: 0, sigIds: comp.map((b) => (buckets[b] as SigBucket).sigId),
+    };
   });
 
-  const keyOrd = (s: Super): number => s.members[s.cursor] as number;
   const better = (ga: number, gb: number): boolean => {
     const a = supers[ga] as Super; const b = supers[gb] as Super;
-    const oa = keyOrd(a); const ob = keyOrd(b);
-    const ha = scoreOfOrdinalHint((a.sigIds[0] as number));
-    const hb = scoreOfOrdinalHint((b.sigIds[0] as number));
-    // Within-order at frontier: score desc, bodyPhrase desc, ordinal asc.
-    // (Block heads use their own sorted first member score via bucket hint;
-    // prototype approximation documented in report.)
-    if (hb.scoreQ6 !== ha.scoreQ6) return hb.scoreQ6 < ha.scoreQ6;
-    if (hb.bodyPhraseCount !== ha.bodyPhraseCount) return hb.bodyPhraseCount < ha.bodyPhraseCount;
-    return oa < ob;
+    // Within-order at frontier from the CURRENT head member's own keys
+    // (score desc, bodyPhrase desc, ordinal asc) — derived from the table.
+    const sa = a.memberScore[a.cursor] as number; const sb = b.memberScore[b.cursor] as number;
+    if (sb !== sa) return sb < sa;
+    const pa = a.memberBp[a.cursor] as number; const pb = b.memberBp[b.cursor] as number;
+    if (pb !== pa) return pb < pa;
+    return (a.members[a.cursor] as number) < (b.members[b.cursor] as number);
   };
   // Simple frontier selection (prototype): linear scan for best ready supernode.
   // Production uses a binary heap (cf. BinaryMaxHeap in rankHeap.ts).
@@ -547,13 +568,27 @@ export function rankGroupsCertified(
   };
 }
 
-/** Per-signature exact depth from a planned global order (relevance per position). */
-export function perSignatureDepths(orderSigIds: Int32Array, limit: number, relatedLimit: number, isRelated: Uint8Array): Map<number, number> {
+/**
+ * Per-signature exact depth from a planned global order (relevance per position).
+ * `strategy` mirrors production representative-depth accounting:
+ * - "separate" (default): only non-related rows count toward the primary
+ *   limit; related rows count only toward relatedLimit.
+ * - "hybrid": related rows ALSO count toward the primary limit (they are
+ *   primary-eligible when intermixed), so a related row at position i can
+ *   satisfy primary depth. Counting related as primary-ineligible under
+ *   hybrid under-retains (Bugbot) — pass the strategy the engine will use.
+ * - "none": no primary/related split; every row counts toward `limit`.
+ */
+export function perSignatureDepths(
+  orderSigIds: Int32Array, limit: number, relatedLimit: number, isRelated: Uint8Array,
+  strategy: "hybrid" | "separate" | "none" = "separate",
+): Map<number, number> {
   const required = new Set<number>();
   let prim = 0, rel = 0;
   for (let i = 0; i < orderSigIds.length; i++) {
     const related = isRelated[i] === 1;
-    if (!related && prim < limit) { prim++; required.add(i); }
+    const primaryEligible = strategy === "none" || strategy === "hybrid" || !related;
+    if (primaryEligible && prim < limit) { prim++; required.add(i); }
     if (related && rel < relatedLimit) { rel++; required.add(i); }
     if (prim >= limit && rel >= relatedLimit) break;
   }

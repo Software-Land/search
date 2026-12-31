@@ -228,7 +228,9 @@ function buildQueryGroupsImpl(
       const mem = membersPerFeature[fid] as number[];
       members.set(mem, offsets[fid] as number);
     } else if (encodings[fid] === 2) {
-      const base = (offsets[fid] as number) * wordsPerBitmap;
+      // offsets[fid] is already a WORD offset into bitmapPool (cumulative
+      // bitmapWords); do not scale again — the reader uses it verbatim.
+      const base = offsets[fid] as number;
       for (const ord of membersPerFeature[fid] as number[]) {
         bitmapPool[base + ((ord / 32) | 0)] = (bitmapPool[base + ((ord / 32) | 0)] as number) | (1 << (ord % 32));
       }
@@ -311,7 +313,7 @@ export function forEachMember(table: GroupTable, groupId: number, visit: (ordina
     for (let i = 0; i < len; i++) visit(table.members[off + i] as number);
   } else {
     const words = Math.ceil(table.docCount / 32);
-    const base = off * words;
+    const base = off; // word offset into bitmapPool, stored unscaled
     for (let wi = 0; wi < words; wi++) {
       let word = table.bitmapPool[base + wi] as number;
       while (word) {

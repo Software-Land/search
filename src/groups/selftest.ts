@@ -3,9 +3,18 @@
  * Not part of the jest suite (test/ ownership stays with production tests).
  */
 import { buildCorpusGroups } from "./corpusGroups.js";
-import { rankGroups, rankGroupsCertified, tarjanScc, type CertifiedRow } from "./ranking.js";
-import { buildQueryGroups, buildQueryGroupsMap, collectMembers, type GroupTable } from "./queryGroups.js";
-import { scoreQ6FromFacts, signatureKey128 } from "./kernel/kernel.js";
+import { buildSignatureBuckets, perSignatureDepths, rankGroups, rankGroupsCertified, tarjanScc, type CertifiedRow } from "./ranking.js";
+import { buildQueryGroups, buildQueryGroupsMap, collectMembers, memberAt, type GroupTable } from "./queryGroups.js";
+import { hashRetrieval, scoreQ6FromFacts, signatureKey128, tsKernel } from "./kernel/kernel.js";
+import {
+  producerEligibility, stampDirectClass, stampEvidenceFacts, type GroupEvidenceInput,
+} from "./groupEvidence.js";
+import { computeRetainProof, orderMembersWithinSignature } from "./groupPruning.js";
+import { rankGrouped } from "./groupRanking.js";
+import { GroupSession } from "./groupSession.js";
+import { groupSearchOverFacts } from "./groupSearch.js";
+import { verifyRelationshipSplit } from "./groupRelationships.js";
+import { classifyDirect } from "../features/features.js";
 import { constraintSignature } from "../ranking/rankSignature.js";
 import { scoreFeatures } from "../ranking/rank.js";
 import { DIRECT_CLASS_SHIFT, EVIDENCE_FACT_COUNT, FLAG, F } from "./types.js";
@@ -330,6 +339,261 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
     }
     check(`certified == oracle on ${trials} adversarial trials`, mismatches === 0,
       `mismatches=${mismatches} worstMaterializedRatio=${worstMatRatio.toFixed(2)}`);
+  }
+
+  // 10b. Phase 3 regressions + generalized proofs + producer contracts.
+  {
+    // (i) Bitmap offsets: TWO bitmap groups must both decode exactly (words
+    // offset stored unscaled; double-scaling corrupted the 2nd group).
+    {
+      const docCount = 2000;
+      const rows: number[][] = [];
+      const ordList: number[] = [];
+      const mk = (salt: number) => { const r = base(); r[F.BODY_LEXICAL_MILLI] = salt; return r; };
+      const expA: number[] = []; const expB: number[] = [];
+      for (let i = 0; i < 120; i++) { rows.push(mk(500)); ordList.push(i * 2); expA.push(i * 2); }
+      for (let i = 0; i < 120; i++) { rows.push(mk(600)); ordList.push(i * 2 + 1); expB.push(i * 2 + 1); }
+      const tab = buildQueryGroups(factsFor(rows), Int32Array.from(ordList), docCount);
+      const encs = [...tab.groupEncoding].filter((e) => e === 2).length;
+      const byKey = (salt: number) => {
+        for (let g = 0; g < tab.groupCount; g++) {
+          const fid = tab.groupFeatureSet[g] as number;
+          if ((tab.featureFacts[fid * EVIDENCE_FACT_COUNT + F.BODY_LEXICAL_MILLI] as number) === salt) return g;
+        }
+        return -1;
+      };
+      const gA = byKey(500); const gB = byKey(600);
+      const okA = gA >= 0 && collectMembers(tab, gA).join() === expA.join();
+      const okB = gB >= 0 && collectMembers(tab, gB).join() === expB.join();
+      const okM = gB >= 0 && [0, 1, 57, 119].every((j) => memberAt(tab, gB, j) === expB[j]);
+      check("bitmap: 2 bitmap groups decode exactly (word-offset regression)",
+        encs === 2 && okA && okB && okM, `bitmaps=${encs} okA=${okA} okB=${okB} okM=${okM}`);
+    }
+    // (ii) Typo packing: tier splits feature sets, not signatures or scores.
+    {
+      const r1 = base(); r1[F.TYPO_PACKED] = 1;
+      const r2 = base(); r2[F.TYPO_PACKED] = 1 + 2 * 1000;
+      const tab = buildQueryGroups(factsFor([r1, r2]), new Int32Array([0, 1]), 10);
+      const scores = [...tab.featureScoreQ6];
+      check("typo tier: split feature sets, same signature, equal score (+0.35)",
+        tab.featureSetCount === 2 && tab.signatureCount === 1 && scores[0] === scores[1] && scores[0] === 475_000,
+        `sets=${tab.featureSetCount} sigs=${tab.signatureCount} scores=${scores.join("/")} (125000 base lexical + 350000 typo)`);
+    }
+    // (iii) hashRetrieval masks FLAGS to retrieval bits only.
+    {
+      const mkArr = (flags: number) => { const a = base(); a[F.FLAGS] = flags; return new Int32Array(a); };
+      const scoreOnly = hashRetrieval(mkArr(FLAG.MORPHOLOGY_TITLE), 0) === hashRetrieval(mkArr(0), 0);
+      const retrievalBit = hashRetrieval(mkArr(FLAG.TOPICAL_RECALL), 0) !== hashRetrieval(mkArr(0), 0);
+      check("hashRetrieval: score-only bits masked out, recall bits kept", scoreOnly && retrievalBit,
+        `scoreOnlyEq=${scoreOnly} recallDiffers=${retrievalBit}`);
+    }
+    // (iv) Corpus groups honor lexicalFrequency (incl. undefined != {}).
+    {
+      const doc = (ordinal: number, lf?: Record<string, number>) => ({ ordinal, titleIds: [1], bodyIds: [2, 3], lexicalFrequency: lf });
+      const cg = buildCorpusGroups([doc(0, { x: 1 }), doc(1, { x: 1 }), doc(2, {}), doc(3)]);
+      check("corpusGroups: lexicalFrequency splits ({} != absent)",
+        cg.stats.groups === 3 && cg.stats.docsInSharedGroups === 2, JSON.stringify(cg.stats));
+    }
+    // (v) perSignatureDepths hybrid accounting.
+    {
+      const order = new Int32Array([1, 1, 2, 3]);
+      const isRel = new Uint8Array([0, 1, 0, 1]);
+      const sep = perSignatureDepths(order, 2, 0, isRel, "separate");
+      const hyb = perSignatureDepths(order, 2, 0, isRel, "hybrid");
+      check("perSignatureDepths: hybrid counts related toward primary",
+        sep.get(1) === 1 && sep.get(2) === 1 && !sep.has(3) && hyb.get(1) === 2 && !hyb.has(2),
+        `sep=${JSON.stringify([...sep])} hyb=${JSON.stringify([...hyb])} (hybrid: i1 related row fills primary quota, loop breaks before sig2)`);
+    }
+    // (vi) Tied bucket ordering is member-wise, not feature-set concatenation.
+    {
+      const mk = (occ: number) => { const r = base(); r[F.DIRECT_BODY_OCCURRENCE_COUNT] = occ; return r; };
+      const rows = [mk(2), mk(5), mk(5), mk(2), mk(5)]; // ordinals 0..4 interleaved sets
+      const tab = buildQueryGroups(factsFor(rows), new Int32Array([0, 1, 2, 3, 4]), 100);
+      const buckets = buildSignatureBuckets(tab);
+      const all = buckets.flatMap((b) => b.membersSorted);
+      check("bucket order member-wise on tied score/bp (ordinal interleave)",
+        all.join() === "0,1,2,3,4", `order=${all.join()}`);
+    }
+    // (vii) Producer: directClass always stamped; occurrence always computed;
+    // unmodelled score terms fail closed.
+    {
+      const weakBody: GroupEvidenceInput = { bodyLexicalMatch: 0.5, queryCoverage: 0.4, directBodyOccurrenceCount: 2 };
+      const stamped = stampDirectClass(weakBody);
+      const out = new Int32Array(EVIDENCE_FACT_COUNT);
+      stampEvidenceFacts(weakBody, out, 0);
+      const band = ((out[F.FLAGS] as number) >>> DIRECT_CLASS_SHIFT) & 3;
+      const noneEv = producerEligibility({ directBodyOccurrenceCount: -1 }).eligible === false;
+      let threw = "";
+      try { stampEvidenceFacts({ directBodyOccurrenceCount: -1 }, out, 0); } catch (e) { threw = String(e); }
+      const unmodelled = producerEligibility({ directBodyOccurrenceCount: 1, retrievalScore: 0.5 });
+      check("producer: absent directClass classified (not conflated to none)",
+        stamped === classifyDirect(weakBody) && stamped !== "none" && band === 1,
+        `stamped=${stamped} band=${band}`);
+      check("producer: occurrence sentinel fails closed (eligibility + throw)",
+        noneEv && threw.includes("occurrence-uncomputed"), threw.slice(0, 90));
+      check("producer: unmodelled retrievalScore fails closed",
+        !unmodelled.eligible && unmodelled.reasons.some((r) => r.includes("retrievalScore")),
+        unmodelled.reasons.join(";"));
+    }
+    // (viii) Generalized P1 retain proof vs brute-force member-wise oracle:
+    // 300 randomized trials across title/multi-token/phrase fact shapes,
+    // both within-orders, both strategies, weak-pack gate on/off.
+    {
+      const rng = mulberry(777);
+      let violations = 0;
+      let skippedTotal = 0;
+      let matchesTotal = 0;
+      for (let t = 0; t < 300; t++) {
+        const n = 60;
+        const rows: number[][] = [];
+        for (let i = 0; i < n; i++) {
+          const r = base();
+          r[F.TITLE_CONCEPT_MASK] = Math.floor(rng() * 4); // multi-token shapes
+          r[F.BODY_CONCEPT_MASK] = Math.floor(rng() * 4);
+          r[F.FLAGS] = (rng() < 0.3 ? FLAG.EXACT_TITLE_OR_SUMMARY_PHRASE : 0) |
+            (rng() < 0.3 ? FLAG.EXACT_TITLE_TOKEN : 0) |
+            (Math.floor(rng() * 4) << DIRECT_CLASS_SHIFT);
+          r[F.QUERY_COVERAGE_MILLI] = [0, 500, 1000][Math.floor(rng() * 3)] as number;
+          r[F.TITLE_COVERAGE_MILLI] = [0, 500, 800, 1000][Math.floor(rng() * 4)] as number;
+          r[F.BODY_PHRASE_COUNT] = Math.floor(rng() * 5);
+          r[F.DIRECT_BODY_OCCURRENCE_COUNT] = Math.floor(rng() * 4);
+          r[F.PHRASE_ADJACENCY_Q4] = Math.floor(rng() * 3) * 2;
+          r[F.BODY_LEXICAL_MILLI] = [0, 500, 1000][Math.floor(rng() * 3)] as number;
+          r[F.LEXICAL_COVERAGE_MILLI] = [0, 500, 1000][Math.floor(rng() * 3)] as number;
+          r[F.VERSION_BAND] = Math.floor(rng() * 3);
+          if (rng() < 0.15) { r[F.RELEVANCE_KIND] = 1; r[F.RELATIONSHIP_STRENGTH_MILLI] = [0, 500, 1000][Math.floor(rng() * 3)] as number; }
+          rows.push(r);
+        }
+        const ords = new Int32Array(n);
+        for (let i = 0; i < n; i++) ords[i] = i;
+        for (let i = n - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const tmp = ords[i] as number; ords[i] = ords[j] as number; ords[j] = tmp; }
+        const tab = buildQueryGroups(factsFor(rows), ords, n);
+        const withinOrder = t % 2 === 0 ? "bp-always" : "bp-conditional";
+        const weakPackEligible = rng() < 0.5;
+        const strategy = t % 3 === 0 ? "hybrid" : "separate";
+        const proof = computeRetainProof(tab, { limit: 5, relatedLimit: 3, strategy, withinOrder, weakPackEligible });
+        if (!proof.sound) { violations++; continue; }
+        // Brute oracle: representative-score total order over signatures,
+        // within-order inside each signature; take required prefix rows.
+        const useBp = withinOrder === "bp-always" || weakPackEligible;
+        const repScore = new Map<number, number>();
+        for (let g = 0; g < tab.groupCount; g++) repScore.set(tab.groupSignature[g] as number, tab.featureScoreQ6[tab.groupFeatureSet[g] as number] as number);
+        const sigOrder = [...repScore.entries()].sort((a, b) => (b[1] - a[1]) || (a[0] - b[0])).map(([s]) => s);
+        const retained = new Map<number, Set<number>>();
+        for (const sr of proof.perSignature) retained.set(sr.sigId, new Set(sr.retainedOrdinals));
+        let prim = 0, rel = 0;
+        for (const sid of sigOrder) {
+          const ordered = orderMembersWithinSignature(tab, sid, withinOrder, weakPackEligible);
+          void useBp;
+          const fid0 = (() => { for (let g = 0; g < tab.groupCount; g++) if ((tab.groupSignature[g] as number) === sid) return tab.groupFeatureSet[g] as number; return 0; })();
+          const isRel = (tab.featureFacts[fid0 * EVIDENCE_FACT_COUNT + F.RELEVANCE_KIND] as number) === 1;
+          for (const ord of ordered) {
+            const eligP = strategy === "hybrid" || !isRel;
+            const required = (eligP && prim < 5) || (isRel && rel < 3);
+            if (required) {
+              if (eligP) prim++;
+              if (isRel) rel++;
+              if (!retained.get(sid)?.has(ord)) violations++;
+            }
+          }
+        }
+        skippedTotal += proof.skippedTotal;
+        matchesTotal += proof.totalMatches;
+      }
+      check("P1 retain proof: required ⊆ retained on 300 randomized trials (title/multi/phrase, both orders)",
+        violations === 0, `violations=${violations} skipped=${skippedTotal}/${matchesTotal}`);
+      // Fail-closed: unstated order / gate must refuse.
+      const tab0 = buildQueryGroups(factsFor([base(), base()]), new Int32Array([0, 1]), 10);
+      const noOrder = computeRetainProof(tab0, { limit: 5, relatedLimit: 3, withinOrder: undefined as unknown as "bp-always" });
+      const noGate = computeRetainProof(tab0, { limit: 5, relatedLimit: 3, withinOrder: "bp-conditional" });
+      check("P1 proof fails closed without stated order/gate",
+        !noOrder.sound && !noGate.sound, `${noOrder.failReason}/${noGate.failReason}`);
+    }
+    // (ix) Ranking facade: uniform default; certified only behind flag.
+    {
+      const rows = [base(), base(), base()];
+      const tab = buildQueryGroups(factsFor(rows), new Int32Array([0, 1, 2]), 10);
+      const cmp = () => 0;
+      const def = rankGrouped(tab, cmp, { limit: 2, relatedLimit: 1, withinOrder: "bp-always" });
+      const gated = rankGrouped(tab, cmp, { limit: 2, relatedLimit: 1, withinOrder: "bp-always", depthMode: "certified" });
+      const allowed = rankGrouped(tab, cmp, { limit: 2, relatedLimit: 1, withinOrder: "bp-always", depthMode: "certified", allowCertifiedDepth: true });
+      check("ranking facade: uniform default, certified gated behind explicit flag",
+        def.mode === "uniform" && gated.mode === "fail-closed" && allowed.mode === "certified",
+        `${def.mode}/${gated.mode}/${allowed.mode}`);
+    }
+    // (x) Session reuse + facade end-to-end (split-by-fact audit).
+    {
+      const session = new GroupSession();
+      const rows = [base(), base()];
+      const facts = factsFor(rows);
+      const cmp = () => 0;
+      const planIn = { limit: 10, relatedLimit: 5, withinOrder: "bp-always" as const };
+      const run1 = session.run(facts, new Int32Array([0, 1]), 10, cmp, planIn);
+      const run2 = session.run(facts, new Int32Array([0, 1]), 10, cmp, planIn);
+      const ev = (related: boolean): GroupEvidenceInput => ({
+        bodyLexicalMatch: 0.5, queryCoverage: 0.5, directBodyOccurrenceCount: 1,
+        relevanceKind: related ? "related" : "direct", relationshipStrength: related ? 0.8 : 0,
+      });
+      const res = groupSearchOverFacts({
+        evidences: [ev(false), ev(false), ev(true)],
+        masks: [[1, 1], [1, 1], [0, 1]],
+        ordinals: [0, 1, 2],
+        docCount: 3,
+        compareSignatures: cmp,
+        plan: planIn,
+      });
+      check("session reuse (active=0 between runs) + groupSearchOverFacts split audit",
+        session.active === 0 && session.runs === 2 && session.retainedBytes > 0 &&
+        run1.proof.sound && run2.proof.sound &&
+        res.mode === "grouped" && res.relationshipSplitOk && verifyRelationshipSplit(res.table).ok,
+        `runs=${session.runs} retained=${session.retainedBytes} facade=${res.mode}`);
+      void tsKernel;
+    }
+    // (xi) Producer differential: stamped facts' kernel signature == production
+    // constraintSignature with the stamped class (absent directClass resolved).
+    {
+      const rng = mulberry(909);
+      const pick = <T,>(arr: T[]): T => arr[Math.floor(rng() * arr.length)] as T;
+      let mismatch = 0;
+      const inputs: unknown[] = [];
+      for (let i = 0; i < 200; i++) {
+        const input: GroupEvidenceInput = {
+          exactTitleMatch: rng() < 0.3, exactTitleTokenMatch: rng() < 0.3,
+          queryCoverage: pick([0, 0.5, 0.667, 0.999, 1]), titleCoverage: pick([0, 0.8, 1]),
+          titlePrefixQuality: pick([0, 0.5, 1]), bodyLexicalMatch: pick([0, 0.5, 1]),
+          lexicalConceptCoverage: pick([0, 0.5, 1]), bodyPhraseCount: pick([0, 1, 2, 5]),
+          directBodyOccurrenceCount: pick([0, 1, 2]), phraseAdjacency: pick([0, 0.5, 1]),
+          typoDistance: pick([0, 1, 2]), morphologyMatch: rng() < 0.3,
+          shortLiteralLeadMatch: rng() < 0.2, dottedSpanComponentTitleMatch: rng() < 0.2,
+          exactTitleOrSummaryPhrase: rng() < 0.2, ordinaryEquivalenceBodyMatch: rng() < 0.2,
+          contextualTitlePrefix: rng() < 0.2, contextualPrefixQuality: pick([0, 0.5, 1]),
+          standaloneRecallMatch: rng() < 0.2, topicalRecallMatch: rng() < 0.2,
+          topicalRecallTitleMatch: rng() < 0.2, topicalPrimaryTitleMatch: rng() < 0.2,
+          topicalRecallPhraseMatch: rng() < 0.2, equivalentRecallMatch: rng() < 0.2,
+          equivalentRecallTitleMatch: rng() < 0.2, equivalentRecallBodyMatch: rng() < 0.2,
+          configuredConceptMatch: pick([false, "form", "key-in-title"]) as GroupEvidenceInput["configuredConceptMatch"],
+          versionMatch: pick([false, "dotted", "compact-weak"]) as GroupEvidenceInput["versionMatch"],
+          relevanceKind: pick(["direct", "related"]) as GroupEvidenceInput["relevanceKind"],
+          relationshipStrength: pick([0, 0.5, 1]), titleTokenCount: pick([0, 3, 7]),
+          coverageConceptCount: pick([1, 2]),
+        };
+        const arr = new Int32Array(EVIDENCE_FACT_COUNT);
+        stampEvidenceFacts(input, arr, 0);
+        const kern = new Uint32Array(4);
+        signatureKey128(arr, 0, kern, 0);
+        const fv = { ...(input as unknown as Partial<FeatureVector>), directClass: stampDirectClass(input) };
+        (inputs as unknown[]).push([input, [...kern].join(","), String(constraintSignature(fv))]);
+      }
+      // Pairwise-equality differential (kernel bitfield vs production array
+      // encodings differ; equality relations must coincide).
+      for (let i = 0; i + 1 < inputs.length; i++) {
+        const A = inputs[i] as [unknown, string, string];
+        const B = inputs[i + 1] as [unknown, string, string];
+        if ((A[1] === B[1]) !== (A[2] === B[2])) mismatch++;
+      }
+      check("producer differential: kernel/production sig equality coincide with stamped class (200 random)",
+        mismatch === 0, `mismatches=${mismatch}`);
+    }
   }
 
   // 11. Conformance: kernel signature keys vs production constraintSignature (milli-grid pairs).

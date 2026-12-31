@@ -13,7 +13,7 @@
  * bit-identity with the production FeatureVector extractor; group
  * equivalence only requires: equal facts => equal score + signature.
  */
-import { EVIDENCE_FACT_COUNT, F } from "../types.js";
+import { EVIDENCE_FACT_COUNT, F, FLAG } from "../types.js";
 
 export type ScoreWeightsQ6 = {
   exactTitle: number;
@@ -72,7 +72,17 @@ export function hashFacts(facts: Int32Array, slot: number): number {
   return h >>> 0;
 }
 
-/** Retrieval-only hash: title/body concept masks + flags recall bits subset.
+/** FLAGS bits that belong to *retrieval* evidence: which recall paths fired
+ * (standalone/topical/equivalent recall) and their title/phrase match bits.
+ * Score-only bits (exactTitle, morphologyTitle, typo, directClass, ...) are
+ * deliberately excluded: hashing the whole FLAGS word would split retrieval
+ * groups by score evidence and overstate retrieval-group cardinality. */
+export const RETRIEVAL_FLAG_MASK =
+  FLAG.STANDALONE_RECALL | FLAG.TOPICAL_RECALL | FLAG.EQUIVALENT_RECALL |
+  FLAG.TOPICAL_RECALL_TITLE | FLAG.TOPICAL_PRIMARY_TITLE | FLAG.TOPICAL_RECALL_PHRASE |
+  FLAG.EQUIVALENT_RECALL_TITLE | FLAG.EQUIVALENT_RECALL_BODY;
+
+/** Retrieval-only hash: title/body concept masks + retrieval FLAGS subset.
  *  Demonstrates that retrieval groups are coarser than feature sets. */
 export function hashRetrieval(facts: Int32Array, slot: number): number {
   const base = slot * EVIDENCE_FACT_COUNT;
@@ -81,7 +91,7 @@ export function hashRetrieval(facts: Int32Array, slot: number): number {
   h = Math.imul(h, 0x85ebca6b) >>> 0;
   h ^= facts[base + F.BODY_CONCEPT_MASK] | 0;
   h = Math.imul(h, 0x85ebca6b) >>> 0;
-  h ^= facts[base + F.FLAGS] | 0;
+  h ^= (facts[base + F.FLAGS] | 0) & RETRIEVAL_FLAG_MASK;
   return (Math.imul(h, 0x85ebca6b) >>> 0) >>> 0;
 }
 
