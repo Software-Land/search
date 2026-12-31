@@ -225,16 +225,19 @@ class WasmKernelImpl implements GroupKernel {
   }
 
   wordsFirstSet(words: Uint32Array, wordCount: number, startBit: number): number {
+    // Per-chunk relative start: an absolute startBit inside a later chunk
+    // must not let earlier chunks (searched from 0) return early bits.
     let doneWords = 0;
-    let bit = startBit;
     while (doneWords < wordCount) {
       const n = Math.min(wordCount - doneWords, 65536);
-      this.ensureBytes(STAGE_A_OFF + n * 4);
-      this.u32View().set(words.subarray(doneWords, doneWords + n), STAGE_A_OFF / 4);
-      const rel = this.ex.words_first_set(STAGE_A_OFF, n, Math.max(0, bit));
-      if (rel >= 0) return doneWords * 32 + rel;
+      const relStart = startBit - doneWords * 32;
+      if (relStart < n * 32) {
+        this.ensureBytes(STAGE_A_OFF + n * 4);
+        this.u32View().set(words.subarray(doneWords, doneWords + n), STAGE_A_OFF / 4);
+        const rel = this.ex.words_first_set(STAGE_A_OFF, n, Math.max(0, relStart));
+        if (rel >= 0) return doneWords * 32 + rel;
+      }
       doneWords += n;
-      bit = 0;
     }
     return -1;
   }

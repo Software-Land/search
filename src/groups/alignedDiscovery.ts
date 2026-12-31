@@ -40,11 +40,15 @@ import { BLOCK_SIZE, type BlockBound } from "./retrievalDiscovery.js";
 import { DIRECT_CLASS_SHIFT, EVIDENCE_FACT_COUNT, F, FLAG } from "./types.js";
 
 export type AnalyzedDoc = {
+  /** Dense unique document ordinal (0-based index into the corpus). */
   ordinal: number;
   titleTokens: readonly string[];
   titleLemmas: readonly string[];
   bodyTokens: readonly string[];
   bodyLemmas: readonly string[];
+  /** Production summary streams (empty when the schema has no summary role). */
+  summaryTokens?: readonly string[];
+  summaryLemmas?: readonly string[];
   /** Production nonStopTitle length (titleCoverage/pq denominator). */
   nonStopTitleCount: number;
   related?: boolean;
@@ -55,6 +59,7 @@ type AlignedTerm = {
   blockCount: Uint32Array;
   maxTitleTf: Uint16Array;
   maxBodyTf: Uint16Array;
+  maxSummaryTf: Uint16Array;
 };
 
 export type AlignedDiscoveryIndex = {
@@ -73,6 +78,7 @@ function newTerm(blockCount: number): AlignedTerm {
     blockCount: new Uint32Array(blockCount),
     maxTitleTf: new Uint16Array(blockCount),
     maxBodyTf: new Uint16Array(blockCount),
+    maxSummaryTf: new Uint16Array(blockCount),
   };
 }
 
@@ -94,18 +100,25 @@ function evidenceCounts(
 
 export function buildAlignedBlockDiscovery(docs: readonly AnalyzedDoc[]): AlignedDiscoveryIndex {
   const docCount = docs.length;
-  const blockCount = Math.max(1, Math.ceil(docCount / BLOCK_SIZE));
+  // Size blocks from the maximum ORDINAL (not docs.length): sparse/offset
+  // ordinals must not write past the typed arrays and silently drop docs.
+  // Ordinals are contracted dense+unique; negative ordinals are skipped.
+  let maxOrdinal = -1;
+  for (const doc of docs) if (doc.ordinal > maxOrdinal) maxOrdinal = doc.ordinal;
+  const blockCount = Math.max(1, Math.ceil((maxOrdinal + 1) / BLOCK_SIZE));
   const blockMinNonStopTitle = new Uint16Array(blockCount).fill(0xffff);
   const blockRelated = new Uint8Array(blockCount);
   const terms = new Map<string, AlignedTerm>();
   for (const doc of docs) {
+    if (doc.ordinal < 0) continue;
     const b = Math.floor(doc.ordinal / BLOCK_SIZE);
     const nst = Math.max(1, doc.nonStopTitleCount);
     if (nst < (blockMinNonStopTitle[b] as number)) blockMinNonStopTitle[b] = nst;
     if (doc.related) blockRelated[b] = 1;
     const titleCounts = evidenceCounts(doc.titleTokens, doc.titleLemmas);
     const bodyCounts = evidenceCounts(doc.bodyTokens, doc.bodyLemmas);
-    const keys = new Set([...titleCounts.keys(), ...bodyCounts.keys()]);
+    const summaryCounts = evidenceCounts(doc.summaryTokens ?? [], doc.summaryLemmas ?? []);
+    const keys = new Set([...titleCounts.keys(), ...bodyCounts.keys(), ...summaryCounts.keys()]);
     for (const key of keys) {
       let td = terms.get(key);
       if (!td) { td = newTerm(blockCount); terms.set(key, td); }
@@ -113,13 +126,15 @@ export function buildAlignedBlockDiscovery(docs: readonly AnalyzedDoc[]): Aligne
       td.blockBitmap[(b / 32) | 0] = (td.blockBitmap[(b / 32) | 0] as number) | (1 << (b % 32));
       const tt = titleCounts.get(key) ?? 0;
       const bt = bodyCounts.get(key) ?? 0;
+      const st = summaryCounts.get(key) ?? 0;
       if (tt > (td.maxTitleTf[b] as number)) td.maxTitleTf[b] = tt;
       if (bt > (td.maxBodyTf[b] as number)) td.maxBodyTf[b] = bt;
+      if (st > (td.maxSummaryTf[b] as number)) td.maxSummaryTf[b] = st;
     }
   }
   let bytes = blockMinNonStopTitle.byteLength + blockRelated.byteLength;
   for (const td of terms.values()) {
-    bytes += td.blockBitmap.byteLength + td.blockCount.byteLength + td.maxTitleTf.byteLength + td.maxBodyTf.byteLength;
+    bytes += td.blockBitmap.byteLength + td.blockCount.byteLength + td.maxTitleTf.byteLength + td.maxBodyTf.byteLength + td.maxSummaryTf.byteLength;
   }
   return { docCount, blockCount, terms, blockMinNonStopTitle, blockRelated, bytesUsed: bytes, keyCount: terms.size };
 }
@@ -156,6 +171,7 @@ export function boundAlignedFacts(
   const nC = concepts.length;
   const minNonStop = Math.max(1, index.blockMinNonStopTitle[block] as number);
   let titleConcepts = 0, bodyConcepts = 0, eitherConcepts = 0;
+  let summaryPresent = false;
   let titleMatchUpper = 0; // Σ over forms of maxTitleTf (loose, sound)
   let occUpper = 0;
   let minMaxBodyTf = Number.POSITIVE_INFINITY;
@@ -168,6 +184,8 @@ export function boundAlignedFacts(
       if (!td) continue;
       const tt = td.maxTitleTf[block] as number;
       const bt = td.maxBodyTf[block] as number;
+      const st = td.maxSummaryTf[block] as number;
+      if (st > 0) summaryPresent = true;
       if (tt > 0) cTitle = Math.max(cTitle, tt);
       if (bt > 0) cBody = Math.max(cBody, bt);
       titleMatchUpper += tt;
@@ -194,6 +212,7 @@ export function boundAlignedFacts(
     flags |= FLAG.EXACT_TITLE_TOKEN | FLAG.TYPED_SURFACE | FLAG.MORPHOLOGY_TITLE;
     if (minNonStop <= Math.max(1, queryTokenCount)) flags |= FLAG.EXACT_TITLE;
   }
+  if (summaryPresent) flags |= FLAG.EXACT_TITLE_OR_SUMMARY_PHRASE;
   const dcBand = titlePresent ? 3 : bodyPresent ? 1 : 0;
   flags |= dcBand << DIRECT_CLASS_SHIFT;
   if (nC >= 2) flags |= FLAG.MULTI_CONCEPT;
@@ -216,7 +235,11 @@ export function boundAlignedFacts(
   // any form is present in the block (sound overestimate); other
   // score-only facts 18-20/22/23 bound at 0 (packed lane); order facts
   // 24-26 at 0 (score-irrelevant).
-  if (titlePresent || bodyPresent) facts[F.CONFIGURED_FORM_EVIDENCE_MILLI] = 10000;
+  if (titlePresent || bodyPresent || summaryPresent) {
+    facts[F.CONFIGURED_FORM_EVIDENCE_MILLI] = 10000;
+    // Configured-class bonus (form/key-in-title) bounded at its maximum.
+    facts[F.CONFIGURED_CLASS] = 2;
+  }
   const scoreQ6 = scoreQ6FromFacts(facts, 0);
   const signatureKey = new Uint32Array(4);
   signatureKey128(facts, 0, signatureKey, 0);

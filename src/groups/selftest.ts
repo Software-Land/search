@@ -1365,6 +1365,19 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
           const fsW = wk.wordsFirstSet(a, W, startBit);
           let fsManual = -1;
           for (let bit = startBit; bit < W * 32; bit++) { if (((a[bit >> 5] as number) >>> (bit & 31)) & 1) { fsManual = bit; break; } }
+          {
+            // Chunked firstSet: startBit inside a later chunk must not
+            // return bits before startBit (Bugbot).
+            const W2 = 140_000;
+            const big = new Uint32Array(W2);
+            const P = 65536 * 32 + 12345;
+            big[P >> 5] = ((big[P >> 5] as number) | (1 << (P & 31))) >>> 0;
+            big[3] = 1; // early bit, before any tested startBit
+            const hit = wk.wordsFirstSet!(big, W2, P - 100);
+            const miss = wk.wordsFirstSet!(big, W2, P + 1);
+            check("wasm firstSet: chunk-relative startBit honored",
+              hit === P && miss === -1, `hit=${hit} miss=${miss} P=${P}`);
+          }
           check("wasm bitmap ops: OR/popcount/firstSet == manual",
             orOk && pcW === pcManual && fsW === fsManual,
             `orOk=${orOk} popcount=${pcW}/${pcManual} firstSet=${fsW}/${fsManual}`);
@@ -1402,6 +1415,7 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       const analyzed = live.documents.map((d, i) => ({
         ordinal: i, titleTokens: d.titleTokens, titleLemmas: d.titleLemmas,
         bodyTokens: d.bodyTokens, bodyLemmas: d.bodyLemmas,
+        summaryTokens: d.summaryTokens, summaryLemmas: d.summaryLemmas,
         nonStopTitleCount: d.nonStopTitle.length,
       }));
       const tA = performance.now();
@@ -1447,6 +1461,16 @@ export function runSelfTest(): { pass: boolean; checks: Array<{ name: string; ok
       check("literal summaries violate on same corpus (morphology blind spot reproduced)",
         litViol > 0,
         `litViol=${litViol} first=${firstLV} pairs=${pairs} nulls=${litNull}`);
+      {
+        // Sparse/offset ordinals must size blocks by max ordinal, not drop docs.
+        const sparseIdx = buildAlignedBlockDiscovery([
+          { ordinal: 5000, titleTokens: ["search"], titleLemmas: [], bodyTokens: [], bodyLemmas: [], nonStopTitleCount: 1 },
+        ] as never);
+        const sparseBound = boundAlignedFacts(sparseIdx, [["search"]], 1, Math.floor(5000 / BLOCK_SIZE));
+        check("aligned builder sizes blocks by max ordinal (sparse ordinals not dropped)",
+          sparseIdx.blockCount > Math.floor(5000 / BLOCK_SIZE) && sparseBound !== null,
+          `blocks=${sparseIdx.blockCount} bound=${sparseBound ? sparseBound.scoreQ6 : "null"}`);
+      }
       check("summary sizes/build costs reported (aligned vs literal bytes/block)",
         Number.isFinite(bytesPerBlockA) && Number.isFinite(bytesPerBlockL),
         `aligned bytes/blk=${Math.round(bytesPerBlockA)} buildMs=${alignedBuildMs.toFixed(1)} keys=${alignedIdx.keyCount}; literal bytes/blk=${Math.round(bytesPerBlockL)} buildMs=${litBuildMs.toFixed(1)}`);
