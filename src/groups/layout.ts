@@ -1,25 +1,22 @@
 /**
- * Single-allocation typed-array layout (contract proposal).
+ * Single-allocation typed-array layout for group tables.
  *
- * One ArrayBuffer backs every section, 8-byte aligned, with validation and
- * overflow caps mirroring PR #7's `src/indexing/packedStore.ts`
- * (`computePackedStoreLayout`/`carvePackedStore`): duplicate-name and
- * malformed-spec rejection, safe-integer counts/offsets, `maxBytes` cap.
+ * Delegates to PR #7's `src/indexing/packedStore.ts`
+ * (`computePackedStoreLayout` / `carvePackedStore`) — merged into the
+ * workstream K stack in Phase 7, so the Phase-6 local contract port is
+ * deleted and this module is a thin adapter:
+ * `{name, elementType, elements}` → `{name, kind, count}`. One-way import
+ * (groups → indexing); packedStore imports nothing, so no cycle. Section
+ * offsets are packedStore's (8-byte alignment before each section);
+ * `byteLength` is the last section's end (the previous local port padded
+ * the buffer to 8 — views were identical; `totalBytes` now equals the
+ * buffer length exactly).
  *
- * DELEGATION STATUS (Phase 6 task 3): packedStore lives on PR #7
- * (`cursor/packed-store-fingerprint-a867`), which is NOT merged into this
- * branch — importing it here would break this branch's build. The carving
- * contract is therefore ported locally with packedStore-identical offset
- * semantics (align-up before each section; views identical). At wiring
- * time, when PR #7 lands, `computeGroupsLayout` below becomes a thin
- * adapter over `computePackedStoreLayout` (spec mapping
- * `{name, elementType, elements}` → `{name, kind, count}`) and
- * `carveLayout` over `carvePackedStore`; section offsets do not change.
- * Known API gaps for the per-query scratch part (report §17): packedStore
- * kinds exclude `f64` (groups declared it but never used it — dropped);
- * its layout record is frozen/corpus-static oriented (per-query tables
- * re-carve per query — acceptable, same as today); `byteLength` there is
- * the last section's end while groups pads the buffer to 8 (views equal).
+ * Remaining API gaps vs the ratified per-query scratch needs (report
+ * §17.3/§18): packedStore kinds are u32/i32/u8 (no f64 — groups never
+ * used it); its layout record is frozen/corpus-static oriented, while
+ * per-query tables re-carve per query here (acceptable — same as before,
+ * no reuse/growth API needed for the current builder).
  *
  * Proposed section order (corpus-static first, then per-query):
  *   stampByOrdinal  u32[N]     generation stamps (query-reuse, O(N) once)
@@ -36,13 +33,15 @@
  *   featureScoreQ6  i32[S]     rounded score x1e6, once per feature set
  *   signatureKeys   u32[Sig*4] 128-bit signature key (see queryGroups)
  */
+import {
+  carvePackedStore,
+  computePackedStoreLayout,
+  PackedStoreOverflowError,
+  PackedStoreValidationError,
+  DEFAULT_MAX_PACKED_BYTES,
+  type PackedSectionSpec,
+} from "../indexing/packedStore.js";
 import type { PackedLayoutSection } from "./types.js";
-
-const ALIGN = 8;
-
-function alignUp(v: number): number {
-  return Math.ceil(v / ALIGN) * ALIGN;
-}
 
 export type LayoutRequest = {
   name: string;
@@ -63,17 +62,9 @@ export type GroupsLayoutComputation = {
   sections: PackedLayoutSection[];
 };
 
-export class PackedLayoutValidationError extends Error {}
-export class PackedLayoutOverflowError extends Error {
-  constructor(
-    message: string,
-    readonly requestedBytes: number,
-    readonly limitBytes: number,
-    readonly section?: string,
-  ) {
-    super(message);
-  }
-}
+/** Groups-facing aliases for the packedStore error classes (single carver). */
+export const PackedLayoutValidationError = PackedStoreValidationError;
+export const PackedLayoutOverflowError = PackedStoreOverflowError;
 
 const BYTES_PER_ELEMENT: Record<PackedLayoutSection["elementType"], number> = {
   u8: 1,
@@ -81,84 +72,44 @@ const BYTES_PER_ELEMENT: Record<PackedLayoutSection["elementType"], number> = {
   i32: 4,
 };
 
-export const GROUPS_LAYOUT_DEFAULT_MAX_BYTES = 1_073_741_824;
+export const GROUPS_LAYOUT_DEFAULT_MAX_BYTES = DEFAULT_MAX_PACKED_BYTES;
+
+function alignUp8(v: number): number {
+  return Math.ceil(v / 8) * 8;
+}
+
+function toSpecs(requests: readonly LayoutRequest[]): PackedSectionSpec[] {
+  return requests.map((r) => ({ name: r.name, kind: r.elementType, count: r.elements }));
+}
+
+function translateSections(
+  requests: readonly LayoutRequest[],
+  sections: Readonly<Record<string, { name: string; kind: string; byteOffset: number; byteLength: number; count: number }>>,
+): PackedLayoutSection[] {
+  return requests.map((r) => {
+    const s = sections[r.name] as { byteOffset: number; byteLength: number; count: number; kind: PackedLayoutSection["elementType"] };
+    return { name: r.name, byteOffset: s.byteOffset, byteLength: s.byteLength, elementType: s.kind, elements: s.count };
+  });
+}
 
 /**
- * Compute offsets/sizes without allocating (packedStore-identical rules):
- * 8-byte alignment before each section, safe-integer validation, duplicate
- * section rejection, and a `maxBytes` cap (default 1 GiB).
+ * Compute offsets/sizes without allocating (delegates to
+ * `computePackedStoreLayout`: 8-byte alignment, safe-integer validation,
+ * duplicate rejection, `maxBytes` cap default 1 GiB).
  */
 export function computeGroupsLayout(
   requests: readonly LayoutRequest[],
   { maxBytes }: { maxBytes?: number } = {},
 ): GroupsLayoutComputation {
-  const limit = maxBytes === undefined ? GROUPS_LAYOUT_DEFAULT_MAX_BYTES : maxBytes;
-  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit <= 0) {
-    throw new PackedLayoutValidationError(`maxBytes must be a positive safe integer, got ${String(maxBytes)}`);
-  }
-  if (!Array.isArray(requests)) {
-    throw new PackedLayoutValidationError("sections must be an array of {name, elementType, elements}");
-  }
-  const sections: PackedLayoutSection[] = [];
-  const seen = new Set<string>();
-  let cursor = 0;
-  for (const r of requests) {
-    if (!r || typeof r.name !== "string" || !r.name) {
-      throw new PackedLayoutValidationError("each section requires a non-empty string name");
-    }
-    if (seen.has(r.name)) {
-      throw new PackedLayoutValidationError(`duplicate packed section ${JSON.stringify(r.name)}`);
-    }
-    seen.add(r.name);
-    const kind = r.elementType;
-    if (kind !== "u8" && kind !== "u32" && kind !== "i32") {
-      throw new PackedLayoutValidationError(
-        `packed section ${JSON.stringify(r.name)} has unsupported elementType ${String(kind)}`,
-      );
-    }
-    if (typeof r.elements !== "number" || !Number.isSafeInteger(r.elements) || r.elements < 0) {
-      throw new PackedLayoutValidationError(
-        `packed section ${JSON.stringify(r.name)} elements must be a non-negative safe integer, got ${String(r.elements)}`,
-      );
-    }
-    const byteLength = r.elements * BYTES_PER_ELEMENT[kind as PackedLayoutSection["elementType"]];
-    if (!Number.isSafeInteger(byteLength)) {
-      throw new PackedLayoutOverflowError(
-        `packed section ${JSON.stringify(r.name)} byte length ${byteLength} is not a safe integer`,
-        byteLength,
-        limit,
-        r.name,
-      );
-    }
-    const byteOffset = alignUp(cursor);
-    const end = byteOffset + byteLength;
-    if (!Number.isSafeInteger(end)) {
-      throw new PackedLayoutOverflowError(
-        `packed section ${JSON.stringify(r.name)} exceeds safe byte offsets`,
-        end,
-        limit,
-        r.name,
-      );
-    }
-    if (end > limit) {
-      throw new PackedLayoutOverflowError(
-        `packed store allocation of ${end} bytes (through section ${JSON.stringify(r.name)}) exceeds limit ${limit} bytes`,
-        end,
-        limit,
-        r.name,
-      );
-    }
-    sections.push({ name: r.name, byteOffset, byteLength, elementType: kind, elements: r.elements });
-    cursor = end;
-  }
-  return { byteLength: cursor, sections };
+  const layout = computePackedStoreLayout(toSpecs(requests), { maxBytes });
+  return { byteLength: layout.byteLength, sections: translateSections(requests, layout.sections) };
 }
 
 export function carveLayout(requests: LayoutRequest[]): PackedLayout {
-  const { byteLength, sections } = computeGroupsLayout(requests);
-  const totalBytes = alignUp(byteLength);
+  const carved = carvePackedStore(toSpecs(requests));
+  const sections = translateSections(requests, carved.sections);
   const byName = new Map(sections.map((s) => [s.name, s]));
-  return { buffer: new ArrayBuffer(totalBytes), sections, byName, totalBytes, allocations: 1 };
+  return { buffer: carved.buffer, sections, byName, totalBytes: carved.byteLength, allocations: 1 };
 }
 
 export function u32View(layout: PackedLayout, name: string): Uint32Array {
@@ -182,6 +133,6 @@ export function u8View(layout: PackedLayout, name: string): Uint8Array {
 /** Bytes needed by the alternative "separate allocations" baseline. */
 export function separateAllocationBytes(requests: LayoutRequest[]): number {
   let total = 0;
-  for (const r of requests) total += alignUp(r.elements * BYTES_PER_ELEMENT[r.elementType]) + 16;
+  for (const r of requests) total += alignUp8(r.elements * BYTES_PER_ELEMENT[r.elementType]) + 16;
   return total;
 }
