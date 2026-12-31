@@ -251,3 +251,113 @@ describe("fingerprint differential on generated schema-v1 artifacts", () => {
     );
   });
 });
+
+describe("sparse / exotic array historical semantics (review must-fix 1)", () => {
+  test("holes join as empty slots exactly like historical map+join", () => {
+    const sparse = new Array(3);
+    sparse[1] = 7;
+    const nested = { a: [1, , 3], b: [[,]], c: new Array(2) };
+    for (const value of [sparse, nested, [,], [, ,], [undefined, , null]]) {
+      expect(stableStringify(value)).toBe(referenceCanonical(value));
+      expect(stableFingerprint(value)).toBe(referenceFingerprint(value));
+      // Internal consistency: fingerprint equals hashing the retained stringify form.
+      expect(stableFingerprint(value)).toBe(stableFingerprint(stableStringify(value)));
+    }
+    expect(stableStringify(sparse)).toBe("[,7,]");
+  });
+
+  test("null-prototype arrays throw like historical; null-prototype objects work", () => {
+    const arr = [1, 2];
+    Object.setPrototypeOf(arr, null);
+    expect(() => stableFingerprint(arr)).toThrow(TypeError);
+    expect(() => stableFingerprint(arr)).toThrow(/map is not a function/);
+    expect(() => referenceFingerprint(arr)).toThrow(/map is not a function/);
+    const obj = Object.create(null);
+    obj.b = 1;
+    obj.a = [2];
+    expect(stableFingerprint(obj)).toBe(referenceFingerprint(obj));
+  });
+
+  test("own overridden map follows the historical fallback", () => {
+    const arr = [1, 2, 3];
+    arr.map = () => ["OVERRIDDEN"];
+    expect(stableFingerprint(arr)).toBe(referenceFingerprint(arr));
+  });
+
+  test("patched Array.prototype.map is honored historically, then restored cleanly", () => {
+    const original = Array.prototype.map;
+    Array.prototype.map = function () {
+      return ["PATCHED"];
+    };
+    try {
+      expect(stableFingerprint([1, 2, 3])).toBe(referenceFingerprint([1, 2, 3]));
+    } finally {
+      Array.prototype.map = original;
+    }
+    expect(stableFingerprint([1, 2, 3])).toBe(referenceFingerprint([1, 2, 3]));
+  });
+
+  test("length-mutating getters snapshot length once like map", () => {
+    const makeShrink = () => {
+      const a = [10, 20, 30];
+      Object.defineProperty(a, "0", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          a.length = 1;
+          return 10;
+        },
+      });
+      return a;
+    };
+    const makeGrow = () => {
+      const a = [10, 20];
+      Object.defineProperty(a, "0", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          a.push(30, 40);
+          return 10;
+        },
+      });
+      return a;
+    };
+    expect(stableFingerprint(makeShrink())).toBe(referenceFingerprint(makeShrink()));
+    expect(stableFingerprint(makeShrink())).toBe(stableFingerprint("[10,,]"));
+    expect(stableFingerprint(makeGrow())).toBe(referenceFingerprint(makeGrow()));
+    expect(stableFingerprint(makeGrow())).toBe(stableFingerprint("[10,20]"));
+  });
+
+  test("dense proxy arrays fingerprint like their targets", () => {
+    const target = [1, "x", [2, 3]];
+    const proxy = new Proxy(target, {});
+    expect(stableFingerprint(proxy)).toBe(referenceFingerprint(proxy));
+    expect(stableFingerprint(proxy)).toBe(stableFingerprint(target));
+  });
+
+  test("seeded sparse fuzz matches historical impl (2000 cases)", () => {
+    const rand = mulberry32(0xc0ffee);
+    const gen = (depth) => {
+      const r = rand();
+      if (depth <= 0 || r < 0.35) {
+        return [null, true, 1.5, "s", 7][Math.floor(rand() * 5)];
+      }
+      if (r < 0.7) {
+        const len = Math.floor(rand() * 6);
+        const arr = new Array(len);
+        for (let i = 0; i < len; i++) {
+          if (rand() < 0.7) arr[i] = gen(depth - 1);
+        }
+        return arr;
+      }
+      const obj = {};
+      const keys = Math.floor(rand() * 4);
+      for (let i = 0; i < keys; i++) obj[`k${Math.floor(rand() * 3)}`] = gen(depth - 1);
+      return obj;
+    };
+    for (let i = 0; i < 2000; i++) {
+      const value = gen(3);
+      expect(stableFingerprint(value)).toBe(referenceFingerprint(value));
+    }
+  });
+});

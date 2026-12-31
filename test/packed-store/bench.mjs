@@ -177,6 +177,11 @@ for (const sizeArg of (process.argv[2] || "25000").split(",")) {
             retainedMB: packed.retainedDeltaMB,
             retainedExternalMB: packed.retainedExternalMB,
             bufferBytes: packed.built.byteLength,
+            // Buffer-only B/entry at THIS bench corpus shape (350 terms,
+            // mean df ~2300, ~1.27 positions/entry) — not a universal
+            // retained-memory figure. At df=1 the same buffer is 16 B/entry
+            // and true retained heap is ~98 B/entry vs ~317 legacy
+            // (independent review measurement). Quote with df context.
             bytesPerEntry: Number(packedBytesPerEntry(packed.built).toFixed(2)),
           },
         },

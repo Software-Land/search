@@ -1,8 +1,15 @@
 /**
  * Packed positional postings: retained `(doc, tf, positions)` per
  * (field, term) in typed arrays carved from ONE `ArrayBuffer`, replacing the
- * retained `Map<number, number[]>` structure of `positionalIndex.ts`
- * (~100 bytes/entry retained heap) with ~8 bytes/entry plus 4 bytes/position.
+ * retained `Map<number, number[]>` structure of `positionalIndex.ts`.
+ *
+ * Memory accounting (buffer bytes are exact; retained totals also keep the
+ * vocab `termIndex` maps and `terms` arrays): the buffer costs
+ * ~8 B/entry + 4 B/position — 13.08 B/entry at the bench corpus shape
+ * (350 terms, mean df ≈ 2,300, where vocab overhead is negligible) but
+ * 16 B/entry buffer-only at df=1, where true retained incremental cost is
+ * ~98 B/entry (vs ~317 B/entry for the legacy Maps on the same shape).
+ * Quote the buffer figure only with its df context.
  *
  * Layout per field (terms sorted lexicographically, documents ascending —
  * i.e. sorted-id ordinal order — within each term, positions ascending):
@@ -16,10 +23,30 @@
  * Builders pre-size from source cardinalities and throw
  * `PackedStoreOverflowError` (via `packedStore`) before allocating when a
  * count, offset, or the total byte size exceeds its u32/limit bound. There
- * is no growth path: rebuild from the full source to change size.
+ * is no growth path: rebuild from the full source to change size. The
+ * default packed-store cap (1 GiB) applies to `buildIndex`'s eager packed
+ * build, so `buildIndex` itself hard-fails with that explicit error at
+ * ≳65–80M entries (df-dependent) where the former lazy Map build would
+ * have succeeded until first positional use — intended fail-loud
+ * behavior, disclosed here and in the packed-store report. Builders
+ * snapshot token streams at build time; later mutation of document token
+ * arrays is not reflected (the legacy lazy build reflected mutations made
+ * before first positional use).
  *
  * Term strings stay outside the buffer (vocab is cold metadata shared with
  * the lookup `Map`); only fixed-width posting columns are packed.
+ *
+ * `packedAsPositionalIndex` facade non-goals (documented limits, not
+ * drop-in `Map` equivalence): not a `Map` (`instanceof` false, no
+ * `set`/`delete`/`forEach` mutation surface), term iteration is sorted
+ * (legacy Maps were insertion-ordered), `get(term)` returns a fresh
+ * wrapper per call (identity unstable), `byDoc.get` returns a copy
+ * (mutating a returned row never writes back — unlike legacy live rows),
+ * and `structuredClone` of a built index is unsupported (layout closures
+ * throw `DataCloneError`; a cloned facade loses its prototype methods).
+ * Raw views (`packedPositionView`, `fields.*` typed arrays) are live and
+ * writable trusted-internal surfaces: writing through them corrupts the
+ * store by design of the shared buffer.
  */
 
 import { ArtifactValidationError } from "../errors.js";
@@ -82,18 +109,26 @@ function failLexical(message: string, field: string): never {
 }
 
 function requireU32Count(value: number, label: string): void {
-  if (value > U32_MAX) {
+  if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
     throw new PackedStoreOverflowError(`${label} ${value} exceeds the unsigned 32-bit offset range`, {
       requestedBytes: value,
     });
   }
 }
 
-function prefixSums(counts: number[]): Uint32Array {
+/**
+ * Exclusive prefix sums with the overflow check on the JS-number running
+ * total BEFORE storing (storing first would wrap modulo 2^32 and defeat
+ * the check). Exported for overflow unit tests and reuse by validation
+ * passes that need per-document token offsets.
+ */
+export function prefixSums(counts: readonly number[]): Uint32Array {
   const out = new Uint32Array(counts.length + 1);
+  let total = 0;
   for (let i = 0; i < counts.length; i++) {
-    out[i + 1] = out[i] + counts[i];
-    requireU32Count(out[i + 1], "packed offset");
+    total += counts[i];
+    requireU32Count(total, "packed offset");
+    out[i + 1] = total;
   }
   return out;
 }
@@ -269,7 +304,11 @@ export function buildPackedPositionalFromDocuments(
  * Build packed postings from a retained `Map` positional index (conversion
  * path: build Maps at compile time, pack once, drop the Maps). Documents
  * and positions are sorted ascending so the packed form is canonical
- * regardless of Map insertion order.
+ * regardless of Map insertion order (a malformed row's order is thus
+ * canonicalized, duplicates preserved). Rows are nonetheless range-checked
+ * fail-loud (`PackedStoreValidationError`): non-integer/out-of-u32 docs or
+ * positions and structurally missing posting rows never reach the typed
+ * arrays, where they would silently wrap.
  */
 export function buildPackedPositionalFromPositionalIndex(
   index: PositionalIndex,
@@ -287,12 +326,36 @@ export function buildPackedPositionalFromPositionalIndex(
     const posCounts: number[] = [];
     const entries: Array<{ term: string; docs: number[]; rows: number[][] }> = [];
     for (const term of terms) {
-      const byDoc = termsMap.get(term)?.byDoc as Map<number, number[]>;
+      const termPostings = termsMap.get(term) as { byDoc?: Map<number, number[]> } | undefined;
+      const byDoc = termPostings?.byDoc;
+      if (!(byDoc instanceof Map)) {
+        throw new PackedStoreValidationError(
+          `positional index term ${JSON.stringify(term)} (${field}) must carry a byDoc Map`
+        );
+      }
       const docs = [...byDoc.keys()].sort((a, b) => a - b);
       const rows: number[][] = [];
       let pos = 0;
       for (const doc of docs) {
-        const row = [...byDoc.get(doc) as number[]].sort((a, b) => a - b);
+        if (!Number.isInteger(doc) || doc < 0 || doc > U32_MAX) {
+          throw new PackedStoreValidationError(
+            `positional index doc ${String(doc)} for term ${JSON.stringify(term)} (${field}) is not an unsigned 32-bit integer`
+          );
+        }
+        const rawRow = byDoc.get(doc) as number[] | undefined;
+        if (!Array.isArray(rawRow)) {
+          throw new PackedStoreValidationError(
+            `positional index row for term ${JSON.stringify(term)} doc ${doc} (${field}) must be an array`
+          );
+        }
+        for (const position of rawRow) {
+          if (!Number.isInteger(position) || position < 0 || position > U32_MAX) {
+            throw new PackedStoreValidationError(
+              `positional index position ${String(position)} for term ${JSON.stringify(term)} (${field}) is not an unsigned 32-bit integer`
+            );
+          }
+        }
+        const row = [...rawRow].sort((a, b) => a - b);
         rows.push(row);
         pos += row.length;
       }
@@ -341,7 +404,8 @@ function validateFlatPostings(
   termIndex: number,
   term: string,
   documentCount: number,
-  fieldLengths: ArrayLike<number>
+  fieldLengths: ArrayLike<number>,
+  coverage?: { stamps: Uint32Array; offsets: Uint32Array; stamp: number }
 ): { df: number; pos: number } {
   const fieldName = `data.terms[${termIndex}]${field === "title" ? "[2]" : "[3]"}`;
   let cursor = 0;
@@ -370,6 +434,13 @@ function validateFlatPostings(
       if (!Number.isInteger(position) || position <= previousPosition || position >= limit) {
         failLexical(`Invalid token position ${position} in postings for ${JSON.stringify(term)} (${field})`, fieldName);
       }
+      if (coverage) {
+        const slot = coverage.offsets[doc] + position;
+        if (coverage.stamps[slot] !== 0) {
+          failLexical(`Overlapping token positions in postings for ${JSON.stringify(term)} (${field})`, fieldName);
+        }
+        coverage.stamps[slot] = coverage.stamp;
+      }
       previousPosition = position;
     }
     previousDoc = doc;
@@ -380,12 +451,19 @@ function validateFlatPostings(
 }
 
 /**
- * Build packed title/body postings from validated lexical-index term rows
- * (flat `[doc, tf, ...positions]` postings, schema v1). Terms must be
- * unique and sorted, as `parsePayload` guarantees; posting structure is
- * re-validated here because the packed form relies on it. The summary field
- * has no lexical-artifact postings and is built empty — hydrate it from
- * caller documents (`buildPackedPositionalFromDocuments`) when needed.
+ * Build packed title/body postings from lexical-index term rows (flat
+ * `[doc, tf, ...positions]` postings, schema v1). Re-validates term
+ * order/uniqueness, per-term posting monotonicity and bounds, cross-term
+ * position overlap, and full token coverage (transient u32 stamp arrays,
+ * O(total tokens)) — failing with `ArtifactValidationError`. This is NOT
+ * a `parsePayload` replacement (extensions, stats, and document-tuple
+ * tail fields are not validated here) and the builder currently has no
+ * production caller: do not wire it into the payload path without
+ * `parsePayload` + `compactStoreFromPayload` validation upstream.
+ * Per-field term lists contain only terms with df > 0 in that field,
+ * matching the documents builder. The summary field has no
+ * lexical-artifact postings and is built empty — hydrate it from caller
+ * documents (`buildPackedPositionalFromDocuments`) when needed.
  */
 export function buildPackedPositionalFromLexicalTerms(
   input: LexicalPackedInput,
@@ -403,15 +481,40 @@ export function buildPackedPositionalFromLexicalTerms(
     summary: { terms: [], df: [], posCounts: [] },
     body: { terms: [], df: [], posCounts: [] },
   };
+  const titleLengths: number[] = [];
+  const bodyLengths: number[] = [];
   let tokenCount = 0;
   for (let d = 0; d < input.documentCount; d++) {
-    tokenCount += input.titleLengths[d] + input.bodyLengths[d];
+    const titleLength = input.titleLengths[d];
+    const bodyLength = input.bodyLengths[d];
+    if (!Number.isInteger(titleLength) || titleLength < 0) {
+      failLexical(`data.documents[${d}][1] must be a token length`, `data.documents[${d}][1]`);
+    }
+    if (!Number.isInteger(bodyLength) || bodyLength < 0) {
+      failLexical(`data.documents[${d}][2] must be a token length`, `data.documents[${d}][2]`);
+    }
+    titleLengths.push(titleLength);
+    bodyLengths.push(bodyLength);
+    tokenCount += titleLength + bodyLength;
     if (tokenCount > U32_MAX) {
       throw new PackedStoreOverflowError(`token count ${tokenCount} exceeds the unsigned 32-bit range`, {
         requestedBytes: tokenCount,
       });
     }
   }
+  const titleOffsets = prefixSums(titleLengths);
+  const bodyOffsets = prefixSums(bodyLengths);
+  const titleTotal = titleOffsets[titleOffsets.length - 1];
+  const bodyTotal = bodyOffsets[bodyOffsets.length - 1];
+  if (titleTotal > 0x7fffffff || bodyTotal > 0x7fffffff) {
+    throw new PackedStoreOverflowError("lexical validation stamp arrays exceed the typed-array length bound", {
+      requestedBytes: Math.max(titleTotal, bodyTotal),
+    });
+  }
+  const titleStamps = new Uint32Array(titleTotal);
+  const bodyStamps = new Uint32Array(bodyTotal);
+  const titleRows: number[] = [];
+  const bodyRows: number[] = [];
   for (let i = 0; i < input.terms.length; i++) {
     const row = input.terms[i];
     if (!row || typeof row.term !== "string" || !row.term) {
@@ -420,21 +523,42 @@ export function buildPackedPositionalFromLexicalTerms(
     if (i > 0 && !(input.terms[i - 1].term < row.term)) {
       failLexical("Lexical index terms must be unique and sorted", "data.terms");
     }
-    const title = validateFlatPostings(row.title, "title", i, row.term, input.documentCount, input.titleLengths);
-    const body = validateFlatPostings(row.body, "body", i, row.term, input.documentCount, input.bodyLengths);
-    plans.title.terms.push(row.term);
-    plans.title.df.push(title.df);
-    plans.title.posCounts.push(title.pos);
-    plans.body.terms.push(row.term);
-    plans.body.df.push(body.df);
-    plans.body.posCounts.push(body.pos);
+    const title = validateFlatPostings(row.title, "title", i, row.term, input.documentCount, titleLengths, {
+      stamps: titleStamps,
+      offsets: titleOffsets,
+      stamp: i + 1,
+    });
+    const body = validateFlatPostings(row.body, "body", i, row.term, input.documentCount, bodyLengths, {
+      stamps: bodyStamps,
+      offsets: bodyOffsets,
+      stamp: i + 1,
+    });
+    if (title.df > 0) {
+      plans.title.terms.push(row.term);
+      plans.title.df.push(title.df);
+      plans.title.posCounts.push(title.pos);
+      titleRows.push(i);
+    }
+    if (body.df > 0) {
+      plans.body.terms.push(row.term);
+      plans.body.df.push(body.df);
+      plans.body.posCounts.push(body.pos);
+      bodyRows.push(i);
+    }
+  }
+  for (let slot = 0; slot < titleStamps.length; slot++) {
+    if (titleStamps[slot] === 0) failLexical("Posting positions do not cover data.documents.titleTokens", "data.documents");
+  }
+  for (let slot = 0; slot < bodyStamps.length; slot++) {
+    if (bodyStamps[slot] === 0) failLexical("Posting positions do not cover data.documents.bodyTokens", "data.documents");
   }
   return assemblePackedIndex(plans, input.documentCount, tokenCount, options, (views, cursors) => {
     for (const field of ["title", "body"] as const) {
       const packedField = views[field];
       const cursor = cursors[field];
-      for (let t = 0; t < input.terms.length; t++) {
-        const flat = field === "title" ? input.terms[t].title : input.terms[t].body;
+      const rows = field === "title" ? titleRows : bodyRows;
+      for (let t = 0; t < rows.length; t++) {
+        const flat = field === "title" ? input.terms[rows[t]].title : input.terms[rows[t]].body;
         let at = 0;
         while (at < flat.length) {
           const doc = flat[at++];
@@ -453,8 +577,13 @@ export function buildPackedPositionalFromLexicalTerms(
 /**
  * Adapter for a parsed schema-v1 lexical payload (`data`): document tuples
  * `[id, titleLength, bodyLength, ...]` and term tuples
- * `[term, lemma, titleFlat, bodyFlat]`. Tuple shapes are validated with the
- * same `ArtifactValidationError` contract as `parsePayload`.
+ * `[term, lemma, titleFlat, bodyFlat]`. Tuple shapes, unique/sorted
+ * document ids, and (via the terms builder) posting overlap/coverage are
+ * validated with `ArtifactValidationError`. This is deliberately NOT
+ * `parsePayload`-equivalent validation (extensions, stats, and
+ * document-tuple tail fields are unchecked) and the adapter is unwired:
+ * TODO — do not wire into the payload path without `parsePayload` +
+ * `compactStoreFromPayload` validation upstream first.
  */
 export function buildPackedPositionalFromLexicalPayload(
   payload: { documents: readonly unknown[]; terms: readonly unknown[] },
@@ -465,6 +594,7 @@ export function buildPackedPositionalFromLexicalPayload(
   }
   const titleLengths: number[] = [];
   const bodyLengths: number[] = [];
+  let previousId = "";
   for (let i = 0; i < payload.documents.length; i++) {
     const row = payload.documents[i];
     if (!Array.isArray(row) || row.length !== 7) {
@@ -472,6 +602,10 @@ export function buildPackedPositionalFromLexicalPayload(
     }
     const [id, titleLength, bodyLength] = row;
     if (typeof id !== "string" || !id) failLexical(`data.documents[${i}][0] must be a non-empty id`, `data.documents[${i}][0]`);
+    if (i > 0 && !(previousId < id)) {
+      failLexical("Lexical index documents must have unique, sorted ids", "data.documents");
+    }
+    previousId = id;
     if (!Number.isInteger(titleLength) || (titleLength as number) < 0) {
       failLexical(`data.documents[${i}][1] must be a token length`, `data.documents[${i}][1]`);
     }
@@ -698,7 +832,9 @@ class PackedTermsFacade {
  * Duck-typed `PositionalIndex` over packed storage. `get`/`values`/`entries`
  * materialize only the single requested row; nothing per-entry is retained.
  * This lets existing consumers (`retrieval/positionalQueries.ts`,
- * `ranking/evidence/*`) run unchanged on packed storage.
+ * `ranking/evidence/*`) run unchanged on packed storage. It is NOT a real
+ * `Map` — see the module header for the documented non-goals
+ * (structuredClone, copy-not-live rows, sorted term iteration).
  */
 export function packedAsPositionalIndex(packed: PackedPositionalIndex): PositionalIndex {
   const fields = {} as PositionalIndex["fields"];

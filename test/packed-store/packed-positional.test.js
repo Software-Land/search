@@ -18,8 +18,9 @@ import {
   packedDocIds,
   packedHasPosition,
   packedPositions,
+  prefixSums,
 } from "../../dist/indexing/packedPositional.js";
-import { PackedStoreOverflowError } from "../../dist/indexing/packedStore.js";
+import { PackedStoreOverflowError, PackedStoreValidationError } from "../../dist/indexing/packedStore.js";
 import { compileLexicalIndex, parseLexicalIndex } from "../../dist/indexing/lexicalIndex.js";
 import { executePhrasePrefixQuery, executePhraseQuery } from "../../dist/retrieval/positionalQueries.js";
 
@@ -214,13 +215,18 @@ describe("packed positional postings", () => {
     expect(() => buildPackedPositionalFromDocuments(index.documents, { maxBytes: 8 })).toThrow(
       PackedStoreOverflowError
     );
+    // Full position coverage: title doc0 pos0/1 + doc1 pos0 via "alpha";
+    // body doc0/doc1 pos0/1 via "beta".
     const base = {
       documentCount: 2,
       titleLengths: [2, 1],
       bodyLengths: [2, 2],
-      terms: [{ term: "alpha", title: [0, 1, 0, 1, 1, 0], body: [] }],
+      terms: [
+        { term: "alpha", title: [0, 2, 0, 1, 1, 1, 0], body: [] },
+        { term: "beta", title: [], body: [0, 2, 0, 1, 1, 2, 0, 1] },
+      ],
     };
-    expect(buildPackedPositionalFromLexicalTerms(base).entryCount).toBe(2);
+    expect(buildPackedPositionalFromLexicalTerms(base).entryCount).toBe(4);
     const truncated = { ...base, terms: [{ term: "alpha", title: [0, 2, 0], body: [] }] };
     expect(() => buildPackedPositionalFromLexicalTerms(truncated)).toThrow(
       expect.objectContaining({ name: "ArtifactValidationError" })
@@ -246,6 +252,128 @@ describe("packed positional postings", () => {
     expect(() =>
       buildPackedPositionalFromLexicalPayload({ documents: [["a", 1, 1]], terms: [] })
     ).toThrow(expect.objectContaining({ name: "ArtifactValidationError" }));
+  });
+
+  test("lexical builder fails loud on overlap, coverage gaps, phantom terms, duplicate ids", () => {
+    // Cross-term overlap: "alpha" and "beta" both claim title doc0 position 0.
+    const overlap = {
+      documentCount: 2,
+      titleLengths: [2, 1],
+      bodyLengths: [2, 2],
+      terms: [
+        { term: "alpha", title: [0, 2, 0, 1, 1, 1, 0], body: [] },
+        { term: "beta", title: [0, 1, 0], body: [0, 2, 0, 1, 1, 2, 0, 1] },
+      ],
+    };
+    expect(() => buildPackedPositionalFromLexicalTerms(overlap)).toThrow(
+      expect.objectContaining({ name: "ArtifactValidationError" })
+    );
+    // Coverage gap: title doc0 position 1 claimed by no term.
+    const gap = {
+      documentCount: 2,
+      titleLengths: [2, 1],
+      bodyLengths: [2, 2],
+      terms: [
+        { term: "alpha", title: [0, 1, 0, 1, 1, 0], body: [] },
+        { term: "beta", title: [], body: [0, 2, 0, 1, 1, 2, 0, 1] },
+      ],
+    };
+    expect(() => buildPackedPositionalFromLexicalTerms(gap)).toThrow(
+      expect.objectContaining({ name: "ArtifactValidationError" })
+    );
+    // Phantom term: "bodyonly" has df 0 in title and must be absent from
+    // the title field entirely (previously packed as an empty row).
+    const phantom = buildPackedPositionalFromLexicalTerms({
+      documentCount: 2,
+      titleLengths: [2, 1],
+      bodyLengths: [2, 2],
+      terms: [
+        { term: "alpha", title: [0, 2, 0, 1, 1, 1, 0], body: [] },
+        { term: "bodyonly", title: [], body: [0, 2, 0, 1, 1, 2, 0, 1] },
+      ],
+    });
+    expect(phantom.fields.title.termIndex.has("bodyonly")).toBe(false);
+    expect(phantom.fields.title.termIndex.has("alpha")).toBe(true);
+    expect(packedDf(phantom, "body", "bodyonly")).toBe(2);
+    // Payload adapter: duplicate / unsorted document ids fail loud.
+    const dupIds =
+      () =>
+        buildPackedPositionalFromLexicalPayload({
+          documents: [
+            ["a", 0, 0, 0x8d9f9f5a, 0, 0, 0],
+            ["a", 0, 0, 0x8d9f9f5a, 0, 0, 0],
+          ],
+          terms: [],
+        });
+    expect(dupIds).toThrow(expect.objectContaining({ name: "ArtifactValidationError" }));
+    const unsortedIds = () =>
+      buildPackedPositionalFromLexicalPayload({
+        documents: [
+          ["b", 0, 0, 0x8d9f9f5a, 0, 0, 0],
+          ["a", 0, 0, 0x8d9f9f5a, 0, 0, 0],
+        ],
+        terms: [],
+      });
+    expect(unsortedIds).toThrow(expect.objectContaining({ name: "ArtifactValidationError" }));
+    expect(() =>
+      buildPackedPositionalFromLexicalTerms({
+        documentCount: 1,
+        titleLengths: [-1],
+        bodyLengths: [0],
+        terms: [],
+      })
+    ).toThrow(expect.objectContaining({ name: "ArtifactValidationError" }));
+  });
+
+  test("FromMaps conversion range-checks docs and positions fail-loud", () => {
+    const make = (row) => ({
+      fields: {
+        title: { terms: new Map([["alpha", { byDoc: new Map([[0, row]]) }]]) },
+        body: { terms: new Map() },
+        summary: { terms: new Map() },
+      },
+    });
+    expect(() => buildPackedPositionalFromPositionalIndex(make([0]), { documentCount: 1 })).not.toThrow();
+    expect(() => buildPackedPositionalFromPositionalIndex(make([-1]), { documentCount: 1 })).toThrow(
+      PackedStoreValidationError
+    );
+    expect(() => buildPackedPositionalFromPositionalIndex(make([1.5]), { documentCount: 1 })).toThrow(
+      PackedStoreValidationError
+    );
+    expect(() => buildPackedPositionalFromPositionalIndex(make([4294967296]), { documentCount: 1 })).toThrow(
+      PackedStoreValidationError
+    );
+    const badDoc = {
+      fields: {
+        title: { terms: new Map([["alpha", { byDoc: new Map([[-1, [0]]]) }]]) },
+        body: { terms: new Map() },
+        summary: { terms: new Map() },
+      },
+    };
+    expect(() => buildPackedPositionalFromPositionalIndex(badDoc, { documentCount: 1 })).toThrow(
+      PackedStoreValidationError
+    );
+    const missing = {
+      fields: {
+        title: { terms: new Map([["alpha", {}]]) },
+        body: { terms: new Map() },
+        summary: { terms: new Map() },
+      },
+    };
+    expect(() => buildPackedPositionalFromPositionalIndex(missing, { documentCount: 1 })).toThrow(
+      PackedStoreValidationError
+    );
+  });
+
+  test("prefixSums checks overflow before storing into Uint32 (no wrap-before-check)", () => {
+    expect([...prefixSums([])]).toEqual([0]);
+    expect([...prefixSums([3, 4, 0])]).toEqual([0, 3, 7, 7]);
+    expect(prefixSums([4294967295])[1]).toBe(4294967295);
+    // 2^32 would wrap to 0 in a Uint32Array store; must throw instead.
+    expect(() => prefixSums([4294967295, 1])).toThrow(PackedStoreOverflowError);
+    expect(() => prefixSums([4294967295, 2])).toThrow(PackedStoreOverflowError);
+    expect(() => prefixSums([-1])).toThrow(PackedStoreOverflowError);
+    expect(() => prefixSums([1.5])).toThrow(PackedStoreOverflowError);
   });
 
   test("empty corpus packs to one empty allocation", () => {

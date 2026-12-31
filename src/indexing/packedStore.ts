@@ -185,7 +185,12 @@ export function computePackedStoreLayout(
   if (!Array.isArray(sections)) {
     throw new PackedStoreValidationError("sections must be an array of {name, kind, count}");
   }
-  const laidOut: Record<string, PackedSectionLayout> = {};
+  // Null-prototype record: a section literally named "__proto__" must be an
+  // own property (duplicate detection included), not a prototype mutation.
+  const laidOut: Record<string, PackedSectionLayout> = Object.create(null) as Record<
+    string,
+    PackedSectionLayout
+  >;
   let cursor = 0;
   for (const section of sections) {
     if (!section || typeof section.name !== "string" || !section.name) {

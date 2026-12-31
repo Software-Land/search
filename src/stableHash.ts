@@ -46,6 +46,8 @@ export function stableStringify(value: unknown): string {
 
 const HASH_SEED_A = 0x811c9dc5;
 const HASH_SEED_B = 0x9e3779b9;
+/** Native `Array.prototype.map` at module load; arrays whose `map` differs take the historical fallback in `writeCanonical`. */
+const NATIVE_ARRAY_MAP = Array.prototype.map;
 
 /**
  * Incremental form of the historical fingerprint hash.
@@ -120,10 +122,31 @@ function writeCanonical(hasher: CanonicalFingerprinter, value: unknown, seen: Se
   seen.add(value);
   try {
     if (Array.isArray(value)) {
+      // Historical semantics are defined by `value.map(...).join(",")`:
+      // length is snapshotted once by `map`, holes (absent indices, incl.
+      // indices deleted by length-mutating getters) invoke no callback and
+      // join as empty slots, and a missing/non-function `map` (e.g.
+      // null-prototype arrays) throws. Replicate all three while streaming
+      // the dense/native case; arrays with an own/patched `map` fall back
+      // to the historical materializing form for that array only, so the
+      // fingerprint stays bit-identical to `hash(stableStringify(v))` for
+      // every input the historical algorithm accepts. Adversarial proxies
+      // whose traps mutate between reads remain fail-closed/divergent in
+      // trap-call order only — no in-repo input can be sparse or proxied.
+      const mapFn = (value as { map?: unknown }).map;
+      if (typeof mapFn !== "function") throw new TypeError("value.map is not a function");
+      if (mapFn !== NATIVE_ARRAY_MAP) {
+        const mapped = (mapFn as (cb: (item: unknown) => string) => unknown).call(value, (item) =>
+          canonical(item, seen)
+        );
+        hasher.updateText(`[${(mapped as { join: (sep: string) => string }).join(",")}]`);
+        return;
+      }
+      const length = value.length;
       hasher.updateText("[");
-      for (let i = 0; i < value.length; i++) {
+      for (let i = 0; i < length; i++) {
         if (i > 0) hasher.updateText(",");
-        writeCanonical(hasher, value[i], seen);
+        if (i in value) writeCanonical(hasher, value[i], seen);
       }
       hasher.updateText("]");
       return;

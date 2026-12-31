@@ -77,6 +77,29 @@ describe("packed store carving", () => {
     expect(() => store.u32("missing")).toThrow(PackedStoreValidationError);
   });
 
+  test("generic carve rejects duplicate __proto__ sections without pollution", () => {
+    // "__proto__" must be an own property in the layout record (null-proto):
+    // a plain {} would swallow the assignment into the prototype chain and
+    // silently bypass the duplicate-name check.
+    expect(() =>
+      computePackedStoreLayout([
+        { name: "__proto__", kind: "u32", count: 1 },
+        { name: "__proto__", kind: "u32", count: 1 },
+      ])
+    ).toThrow(PackedStoreValidationError);
+    expect(() =>
+      carvePackedStore([
+        { name: "__proto__", kind: "u32", count: 1 },
+        { name: "__proto__", kind: "u32", count: 1 },
+      ])
+    ).toThrow(PackedStoreValidationError);
+    const store = carvePackedStore([{ name: "__proto__", kind: "u32", count: 2 }]);
+    expect([...store.u32("__proto__")]).toEqual([0, 0]);
+    expect(Object.prototype.hasOwnProperty.call(store.sections, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    expect({}.polluted).toBeUndefined();
+  });
+
   test("allocation limits fail loud before allocating (compute + carve)", () => {
     const sections = [{ name: "big", kind: "u32", count: 1000 }];
     expect(() => computePackedStoreLayout(sections, { maxBytes: 100 })).toThrow(PackedStoreOverflowError);
