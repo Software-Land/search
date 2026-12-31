@@ -233,6 +233,6 @@ export type PackedLayoutSection = {
   name: string;
   byteOffset: number;
   byteLength: number;
-  elementType: "u8" | "u32" | "i32" | "f64";
+  elementType: "u8" | "u32" | "i32";
   elements: number;
 };
